@@ -6,13 +6,13 @@
 // token when the caller already confirms it out of band (grantOperator.ts).
 //
 // Usage (needs GOOGLE_APPLICATION_CREDENTIALS or gcloud ADC):
-//   npx ts-node src/scripts/scheduleShadowGame.ts <gameId> <operatorUid> [minutesUntilKickoff]
+//   FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/scheduleShadowGame.ts <gameId> <operatorUid> [minutesUntilKickoff]
 //
 // The operator uid MUST already have the `operator` custom claim
 // (scripts/grantOperator.ts) — this script doesn't check it, it just
 // assumes you've already confirmed it (e.g. via listRecentUsers.ts).
 
-import { initializeApp } from "firebase-admin/app";
+import { initAdminApp, runScript } from "./adminApp";
 import { getFirestore } from "firebase-admin/firestore";
 import { scheduleGameHandler } from "../crowdHandlers";
 
@@ -26,7 +26,7 @@ if (!gameId || !operatorUid) {
   process.exit(1);
 }
 
-initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID ?? "out-coached" });
+initAdminApp();
 
 async function main() {
   const scheduledStartAtMillis = Date.now() + minutesUntilStart * 60_000;
@@ -58,4 +58,4 @@ async function main() {
   console.log(`Kickoff at ${new Date(scheduledStartAtMillis).toISOString()} (join window open now).`);
 }
 
-main().then(() => process.exit(0));
+runScript(main);

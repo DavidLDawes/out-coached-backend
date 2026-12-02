@@ -1,7 +1,7 @@
-// Flat config (ESLint 9+). Non-type-checked TS rules — fast, no project
-// reference wiring — catches the common classes of bug (unused vars,
-// floating promises via no-misused-promises would need type info, so that's
-// deliberately not included here) without slowing CI down.
+// Flat config (ESLint 9+). The recommended (non-type-checked) TS rules, plus
+// two type-aware promise rules via the project service: in trigger code a
+// missed `await` silently drops a Firestore write or lets the function
+// return before it lands, which no other check catches.
 import js from "@eslint/js";
 import tseslint from "typescript-eslint";
 
@@ -12,9 +12,17 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
+    languageOptions: {
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
     rules: {
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
       "@typescript-eslint/no-explicit-any": "warn",
+      "@typescript-eslint/no-floating-promises": "error",
+      "@typescript-eslint/no-misused-promises": "error",
     },
   },
   {

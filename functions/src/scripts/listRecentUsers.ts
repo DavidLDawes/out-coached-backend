@@ -4,18 +4,19 @@
 // Firebase console by hand.
 //
 // Usage (needs GOOGLE_APPLICATION_CREDENTIALS or gcloud ADC):
-//   npx ts-node src/scripts/listRecentUsers.ts [count]
+//   FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/listRecentUsers.ts [count]
 
-import { initializeApp } from "firebase-admin/app";
+import { initAdminApp, runScript } from "./adminApp";
 import { getAuth } from "firebase-admin/auth";
 
 const count = Number(process.argv[2] ?? "10");
 
-initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID ?? "out-coached" });
+initAdminApp();
 
 async function main() {
   const auth = getAuth();
-  const users: { uid: string; createdAt: number; claims: string; providers: string }[] = [];
+  // Keep only the newest `count` while paging, rather than every user.
+  let users: { uid: string; createdAt: number; claims: string; providers: string }[] = [];
   let pageToken: string | undefined;
   do {
     const page = await auth.listUsers(1000, pageToken);
@@ -27,13 +28,14 @@ async function main() {
         providers: u.providerData.map((p) => p.providerId).join(",") || "anonymous",
       });
     }
+    users.sort((a, b) => b.createdAt - a.createdAt);
+    users = users.slice(0, count);
     pageToken = page.pageToken;
   } while (pageToken);
 
-  users.sort((a, b) => b.createdAt - a.createdAt);
   for (const u of users.slice(0, count)) {
     console.log(`${new Date(u.createdAt).toISOString()}  ${u.uid}  claims=${u.claims}  providers=${u.providers}`);
   }
 }
 
-main().then(() => process.exit(0));
+runScript(main);

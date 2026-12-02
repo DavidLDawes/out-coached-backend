@@ -1,7 +1,7 @@
 // Ad-hoc read-only diagnostic: dumps every play, its wagers/reports/result,
 // ledger entries, and every player doc for a game.
-// Usage: npx ts-node src/scripts/checkGameFull.ts <gameId>
-import { initializeApp } from "firebase-admin/app";
+// Usage: FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/checkGameFull.ts <gameId>
+import { initAdminApp, runScript } from "./adminApp";
 import { getFirestore } from "firebase-admin/firestore";
 
 const [gameId] = process.argv.slice(2);
@@ -10,7 +10,7 @@ if (!gameId) {
   process.exit(1);
 }
 
-initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID ?? "out-coached" });
+initAdminApp();
 
 async function main() {
   const db = getFirestore();
@@ -37,4 +37,4 @@ async function main() {
     console.log(doc.id, JSON.stringify(doc.data()));
   }
 }
-main().then(() => process.exit(0));
+runScript(main);

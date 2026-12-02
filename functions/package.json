@@ -7,8 +7,9 @@
   },
   "main": "lib/index.js",
   "scripts": {
-    "build": "tsc",
-    "build:watch": "tsc --watch",
+    "build": "tsc -p tsconfig.build.json",
+    "build:watch": "tsc -p tsconfig.build.json --watch",
+    "typecheck": "tsc --noEmit",
     "lint": "eslint src",
     "serve": "npm run build && firebase emulators:start --only functions,firestore,auth",
     "seed": "ts-node src/scripts/seedGame.ts",

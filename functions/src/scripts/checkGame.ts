@@ -1,6 +1,6 @@
 // Ad-hoc read-only diagnostic: dumps a game doc and its current play doc.
-// Usage: npx ts-node src/scripts/checkGame.ts <gameId> [playId]
-import { initializeApp } from "firebase-admin/app";
+// Usage: FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/checkGame.ts <gameId> [playId]
+import { initAdminApp, runScript } from "./adminApp";
 import { getFirestore } from "firebase-admin/firestore";
 
 const [gameId, playIdArg] = process.argv.slice(2);
@@ -9,7 +9,7 @@ if (!gameId) {
   process.exit(1);
 }
 
-initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID ?? "out-coached" });
+initAdminApp();
 
 async function main() {
   const db = getFirestore();
@@ -26,4 +26,4 @@ async function main() {
     console.log(`REPORTS on ${playId}:`, reportsSnap.docs.map((d) => d.data()));
   }
 }
-main().then(() => process.exit(0));
+runScript(main);
