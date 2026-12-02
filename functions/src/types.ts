@@ -2,7 +2,7 @@
 // side; the Android app keeps an equivalent set of Kotlin data classes.
 // Change both together, and update DESIGN.md §6 alongside.
 
-import type { Timestamp } from "firebase-admin/firestore";
+import type { FieldValue, Timestamp } from "firebase-admin/firestore";
 
 export type GameStatus = "scheduled" | "live" | "halftime" | "final";
 
@@ -27,6 +27,7 @@ export interface CrowdConfigFields {
   crowdMode?: CrowdMode;
   snapBurstWindowSeconds?: number;
   snapBurstMinReports?: number;
+  momentBurstWindowSeconds?: number;
   momentBurstMinReports?: number;
   endGameGraceSeconds?: number;
   joinWindowSeconds?: number;
@@ -62,6 +63,7 @@ export interface Game {
   operatorUids: string[];
   scheduledStartAt?: Timestamp; // §12.10 — set by scheduleGame
   adMode?: AdMode; // §12.8 — crowd-driven Commercial/Game toggle
+  adModeChangedAt?: Timestamp; // §12.8 — when adMode last flipped (stale-signal filter)
   endGameHoldUntil?: Timestamp; // §12.9 — grace period for irreversible markers
   endGameHoldType?: "end_game" | "start_ot";
 }
@@ -103,7 +105,12 @@ export interface ReportingFlag {
   resultShare?: number;
 }
 
-export type PlayState = "open" | "locked" | "settling" | "settled" | "voided";
+/**
+ * "settling" and "undoing" are function-only claim states: each marks a
+ * settlement or undo that has started but not finished, so a retry resumes
+ * it instead of starting a second one.
+ */
+export type PlayState = "open" | "locked" | "settling" | "settled" | "undoing" | "voided";
 export type PlayType = "run" | "pass";
 
 export interface PlayResult {
@@ -133,6 +140,14 @@ export interface Play {
   typeOfficial?: PlayType;
   resultOfficial?: string;
   reportingFlag?: ReportingFlag; // §12.6 audit trail
+  /**
+   * How many times this play's settlement has been undone. Each settlement
+   * attempt writes its ledger entries under this generation, so a
+   * re-settlement after UNDO gets fresh ledger doc IDs instead of colliding
+   * with the (append-only, never deleted) entries of the reversed one.
+   * Absent = 0.
+   */
+  settlementGen?: number;
 }
 
 export interface WagerRevision {
@@ -172,7 +187,12 @@ export interface LedgerEntry {
   playerUid: string;
   playId: string;
   createdAt: Timestamp;
+  /** Play.settlementGen this entry belongs to. Absent on pre-generation entries = 0. */
+  gen?: number;
 }
+
+/** A LedgerEntry as written: createdAt is a server-timestamp sentinel. */
+export type LedgerEntryWrite = Omit<LedgerEntry, "createdAt"> & { createdAt: FieldValue };
 
 export interface LeaderboardBalanceEntry {
   uid: string;

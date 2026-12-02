@@ -4,7 +4,12 @@ import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
 import { onDocumentCreated, onDocumentUpdated } from "firebase-functions/v2/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { logger } from "firebase-functions/v2";
-import { advanceAfterVoidHandler, settlePlayHandler, undoLastSettlementHandler } from "./handlers";
+import {
+  advanceAfterVoidHandler,
+  settlePlayHandler,
+  topUpBustedPlayersHandler,
+  undoLastSettlementHandler,
+} from "./handlers";
 import {
   cancelHoldHandler,
   handleMomentSignal,
@@ -16,9 +21,25 @@ import {
   type ScheduleGameArgs,
 } from "./crowdHandlers";
 import { isFirstGoingLive, sendGameLiveNotification } from "./notifications";
-import type { Game, MomentSignal, MomentType, Play } from "./types";
+import type { CrowdReport, Game, MomentSignal, MomentType, Play } from "./types";
 
 initializeApp();
+
+/**
+ * Runs a callable's handler, logging unexpected failures. HttpsErrors are
+ * the handler's own deliberate rejections (permission, precondition) and are
+ * already logged where they're raised.
+ */
+async function logFailures<T>(name: string, context: Record<string, unknown>, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (!(error instanceof HttpsError)) {
+      logger.error(`${name} failed`, { ...context, error: String(error) });
+    }
+    throw error;
+  }
+}
 
 // Deploy/emulator smoke test only.
 export const ping = onRequest((_req, res) => {
@@ -33,7 +54,11 @@ export const ping = onRequest((_req, res) => {
  * (settling -> settled) and undo's writes (clearing result) don't cause it
  * to recurse into itself. See handlers.ts for the actual settlement logic.
  */
-export const settlePlay = onDocumentUpdated("games/{gameId}/plays/{playId}", async (event) => {
+// retry: settlePlayHandler is idempotent end to end (atomic claim, stored
+// plan, exists-checked ledger transactions, state-checked finalize), so a
+// failed or crashed attempt is retried and resumes from "settling" instead
+// of leaving the play stuck there.
+export const settlePlay = onDocumentUpdated({ document: "games/{gameId}/plays/{playId}", retry: true }, async (event) => {
   const before = event.data?.before.data() as Play | undefined;
   const after = event.data?.after.data() as Play | undefined;
   const { gameId, playId } = event.params as { gameId: string; playId: string };
@@ -53,7 +78,7 @@ export const settlePlay = onDocumentUpdated("games/{gameId}/plays/{playId}", asy
 /**
  * Opens the next play after VOID (no money moves — see handlers.ts).
  */
-export const advanceAfterVoid = onDocumentUpdated("games/{gameId}/plays/{playId}", async (event) => {
+export const advanceAfterVoid = onDocumentUpdated({ document: "games/{gameId}/plays/{playId}", retry: true }, async (event) => {
   const before = event.data?.before.data() as Play | undefined;
   const after = event.data?.after.data() as Play | undefined;
   const { gameId, playId } = event.params as { gameId: string; playId: string };
@@ -99,6 +124,26 @@ export const notifyGameLive = onDocumentUpdated("games/{gameId}", async (event) 
 });
 
 /**
+ * DESIGN.md §4.3: when a game enters halftime (operator write or the crowd
+ * `half` moment), top busted players back up if the game's bustedTopUp
+ * flag is on. Idempotent, so retrying is safe.
+ */
+export const topUpBustedAtHalftime = onDocumentUpdated({ document: "games/{gameId}", retry: true }, async (event) => {
+  const before = event.data?.before.data() as Game | undefined;
+  const after = event.data?.after.data() as Game | undefined;
+  const { gameId } = event.params as { gameId: string };
+  if (after?.status !== "halftime" || before?.status === "halftime" || !after.config?.bustedTopUp) return;
+
+  logger.info("topUpBustedAtHalftime triggered", { gameId });
+  try {
+    await topUpBustedPlayersHandler(getFirestore(), gameId);
+  } catch (error) {
+    logger.error("topUpBustedAtHalftime failed", { gameId, error: String(error) });
+    throw error;
+  }
+});
+
+/**
  * DESIGN.md §3/§7.2 (+§12.9): reverses the most recent settled play.
  * Operators for operator-driven games; the `monitor` custom claim for
  * crowd-run games. See handlers.ts for the actual reversal logic.
@@ -112,14 +157,9 @@ export const undoLastSettlement = onCall(async (request) => {
 
   const isMonitor = request.auth?.token?.monitor === true;
   logger.info("undoLastSettlement called", { gameId, playId, uid, isMonitor });
-  try {
-    return await undoLastSettlementHandler(getFirestore(), gameId, playId, uid, isMonitor);
-  } catch (error) {
-    if (!(error instanceof HttpsError)) {
-      logger.error("undoLastSettlement failed", { gameId, playId, uid, error: String(error) });
-    }
-    throw error;
-  }
+  return await logFailures("undoLastSettlement", { gameId, playId, uid }, () =>
+    undoLastSettlementHandler(getFirestore(), gameId, playId, uid, isMonitor),
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -152,8 +192,9 @@ export const onReportCreated = onDocumentCreated(
   "games/{gameId}/plays/{playId}/reports/{reportId}",
   async (event) => {
     const { gameId, playId } = event.params as { gameId: string; playId: string };
+    const phase = (event.data?.data() as CrowdReport | undefined)?.phase;
     try {
-      await handleReport(getFirestore(), gameId, playId);
+      await handleReport(getFirestore(), gameId, playId, Date.now(), phase);
     } catch (error) {
       logger.error("onReportCreated failed", { gameId, playId, error: String(error) });
       throw error;
@@ -183,7 +224,9 @@ export const cancelHold = onCall(async (request) => {
   if (!gameId) throw new HttpsError("invalid-argument", "gameId is required.");
 
   logger.info("cancelHold called", { gameId, uid });
-  await cancelHoldHandler(getFirestore(), gameId, request.auth?.token?.monitor === true);
+  await logFailures("cancelHold", { gameId, uid }, () =>
+    cancelHoldHandler(getFirestore(), gameId, request.auth?.token?.monitor === true),
+  );
 });
 
 /** §12.9 — monitor-only: void the current play from the monitor console. */
@@ -194,7 +237,9 @@ export const monitorVoidPlay = onCall(async (request) => {
   if (!gameId || !playId) throw new HttpsError("invalid-argument", "gameId and playId are required.");
 
   logger.info("monitorVoidPlay called", { gameId, playId, uid });
-  await monitorVoidPlayHandler(getFirestore(), gameId, playId, request.auth?.token?.monitor === true);
+  await logFailures("monitorVoidPlay", { gameId, playId, uid }, () =>
+    monitorVoidPlayHandler(getFirestore(), gameId, playId, request.auth?.token?.monitor === true),
+  );
 });
 
 /**
@@ -210,7 +255,9 @@ export const operatorForceMoment = onCall(async (request) => {
   if (!gameId || !momentType) throw new HttpsError("invalid-argument", "gameId and momentType are required.");
 
   logger.info("operatorForceMoment called", { gameId, momentType, uid });
-  await operatorForceMomentHandler(getFirestore(), gameId, momentType, uid);
+  await logFailures("operatorForceMoment", { gameId, momentType, uid }, () =>
+    operatorForceMomentHandler(getFirestore(), gameId, momentType, uid),
+  );
 });
 
 /**
@@ -223,5 +270,7 @@ export const scheduleGame = onCall(async (request) => {
 
   const args = (request.data ?? {}) as ScheduleGameArgs;
   logger.info("scheduleGame called", { gameId: args.gameId, uid });
-  return await scheduleGameHandler(getFirestore(), args, uid, request.auth?.token?.operator === true);
+  return await logFailures("scheduleGame", { gameId: args.gameId, uid }, () =>
+    scheduleGameHandler(getFirestore(), args, uid, request.auth?.token?.operator === true),
+  );
 });

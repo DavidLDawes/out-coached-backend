@@ -3,7 +3,7 @@
 // §4.3 without needing the emulator. index.ts wires this up to real
 // Firestore reads/writes.
 
-import type { PlayType } from "./types";
+import type { LedgerReason, PlayType } from "./types";
 
 export interface WagerLike {
   playerUid: string;
@@ -12,6 +12,8 @@ export interface WagerLike {
   typeStake: number;
   resultStake: number;
   placedAtMillis: number;
+  /** Revision doc ID — tie-breaker for revisions sharing a server timestamp. */
+  revisionId?: string;
 }
 
 export interface CountedWager {
@@ -33,7 +35,12 @@ export function selectCountedWagers(
   revisions: WagerLike[],
   cutoffMillis: number,
 ): Map<string, CountedWager> {
-  const sorted = [...revisions].sort((a, b) => a.placedAtMillis - b.placedAtMillis);
+  // Deterministic order: two revisions can share a server timestamp (e.g.
+  // written in one batch), and without a tie-breaker the counted one would
+  // depend on the order Firestore happened to return the docs in.
+  const sorted = [...revisions].sort(
+    (a, b) => a.placedAtMillis - b.placedAtMillis || (a.revisionId ?? "").localeCompare(b.revisionId ?? ""),
+  );
   const counted = new Map<string, CountedWager>();
   for (const rev of sorted) {
     if (rev.placedAtMillis <= cutoffMillis) {
@@ -178,10 +185,138 @@ export function computeSettlement(
   };
 }
 
-/** playId is a zero-padded sequence number (DESIGN.md §6) — "0001", "0002", ... */
+/**
+ * playId is a zero-padded sequence number (DESIGN.md §6) — "0001", "0002", ...
+ * The width only grows past 4 digits after play 9999, far beyond any real
+ * game, at which point string order would stop matching play order.
+ */
 export function adjacentPlayId(playId: string, delta: 1 | -1): string | null {
   const width = playId.length;
   const next = parseInt(playId, 10) + delta;
   if (next < 1) return null;
   return String(next).padStart(width, "0");
+}
+
+// ---------------------------------------------------------------------------
+// Ledger generations and settlement plans
+// ---------------------------------------------------------------------------
+
+/**
+ * Deterministic ledger doc ID for one player's entry on one play. Generation
+ * 0 keeps the original `{playId}_{uid}` shape so entries written before
+ * generations existed still line up; each UNDO bumps the play's generation,
+ * so a re-settlement writes fresh IDs instead of colliding with the
+ * append-only entries of the settlement it replaced.
+ */
+export function ledgerDocId(playId: string, uid: string, gen: number, suffix?: string): string {
+  const base = gen === 0 ? `${playId}_${uid}` : `${playId}_g${gen}_${uid}`;
+  return suffix ? `${base}_${suffix}` : base;
+}
+
+export interface StatsIncrement {
+  typeBets: number;
+  typeCorrect: number;
+  typeWrong: number;
+  resultCorrect: number;
+}
+
+/**
+ * One balance movement plus its ledger entry. `delta` is the requested
+ * amount; with `floorAtZero` the applied amount is clamped so it never
+ * takes a balance below 0 (reporting penalties, DESIGN.md §12.4).
+ */
+export interface LedgerOp {
+  docId: string;
+  uid: string;
+  playId: string;
+  delta: number;
+  reason: LedgerReason;
+  gen: number;
+  statsInc?: StatsIncrement;
+  floorAtZero?: boolean;
+  /** Top-up op: ignore `delta`, raise a balance at or below 0 to this amount. */
+  topUpTo?: number;
+}
+
+export interface ReportingOutcomeLike {
+  uid: string;
+  delta: number;
+  reason: "reporting_bonus" | "reporting_penalty";
+  pool: "type" | "result";
+}
+
+/**
+ * The full, persisted description of one settlement. Computed once, from
+ * the balances as they stood *before* any of it was applied, and stored so a
+ * recovered settlement replays exactly the same plan instead of recomputing
+ * pools from balances that already include part of it.
+ */
+export interface SettlementPlan {
+  gen: number;
+  cutoffAtMillis: number;
+  typePool: number;
+  resultPool: number;
+  typeWinners: number;
+  resultWinners: number;
+  ops: LedgerOp[];
+}
+
+/**
+ * Settlement ops come first, then reporting ops, and ops are applied in
+ * order — so a reporting penalty's floor sees the post-settlement balance.
+ */
+export function buildSettlementPlan(
+  playId: string,
+  gen: number,
+  cutoffAtMillis: number,
+  summary: SettlementSummary,
+  reporting: ReportingOutcomeLike[],
+): SettlementPlan {
+  const ops: LedgerOp[] = summary.players.map((p) => ({
+    docId: ledgerDocId(playId, p.playerUid, gen),
+    uid: p.playerUid,
+    playId,
+    delta: p.delta,
+    reason: "settlement",
+    gen,
+    statsInc: {
+      typeBets: 1,
+      typeCorrect: p.typeCorrect ? 1 : 0,
+      typeWrong: p.typeCorrect ? 0 : 1,
+      resultCorrect: p.resultCorrect ? 1 : 0,
+    },
+  }));
+  for (const r of reporting) {
+    const op: LedgerOp = {
+      docId: ledgerDocId(playId, r.uid, gen, `reporting_${r.pool}`),
+      uid: r.uid,
+      playId,
+      delta: r.delta,
+      reason: r.reason,
+      gen,
+    };
+    if (r.delta < 0) op.floorAtZero = true;
+    ops.push(op);
+  }
+  return {
+    gen,
+    cutoffAtMillis,
+    typePool: summary.typePool,
+    resultPool: summary.resultPool,
+    typeWinners: summary.typeWinners,
+    resultWinners: summary.resultWinners,
+    ops,
+  };
+}
+
+/** The amount an op actually moves, given the balance it applies to. */
+export function appliedDelta(op: Pick<LedgerOp, "delta" | "floorAtZero" | "topUpTo">, balance: number): number {
+  if (op.topUpTo !== undefined) return topUpDelta(balance, op.topUpTo);
+  if (!op.floorAtZero) return op.delta;
+  return Math.max(op.delta, -Math.max(balance, 0));
+}
+
+/** DESIGN.md §4.3 busted-player top-up: back up to `amount`, never down. */
+export function topUpDelta(balance: number, amount: number): number {
+  return balance <= 0 ? amount - balance : 0;
 }
