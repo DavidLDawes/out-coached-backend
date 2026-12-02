@@ -1,11 +1,19 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
-# Please see the documentation for all configuration options:
-# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+# Dependabot version updates for this repo's two real ecosystems: the Cloud
+# Functions package (npm, in functions/) and the GitHub Actions workflows.
+# (This file was previously copied from the Android repo and targeted
+# gradle, which doesn't exist here, so no version updates ever ran.)
+#
+# Any `ignore` entry added here needs a matching hold in
+# .github/dependency-holds.yml (see git-mgr's "Dependency holds").
 
 version: 2
 updates:
-  - package-ecosystem: "gradle" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: "npm"
+    directory: "/functions"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
     schedule:
       interval: "weekly"

@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   adjacentPlayId,
+  appliedDelta,
+  buildSettlementPlan,
   clampStakeToBalance,
   computeSettlement,
+  ledgerDocId,
   selectCountedWagers,
   settlePool,
+  topUpDelta,
   type CountedWager,
   type WagerLike,
 } from "./settlement";
@@ -184,5 +188,53 @@ describe("adjacentPlayId", () => {
 
   it("returns null decrementing before the first play", () => {
     expect(adjacentPlayId("0001", -1)).toBeNull();
+  });
+});
+
+describe("ledger generations and settlement plans", () => {
+  it("keeps the original ledger ID shape for generation 0", () => {
+    expect(ledgerDocId("0007", "uid1", 0)).toBe("0007_uid1");
+    expect(ledgerDocId("0007", "uid1", 0, "reporting_type")).toBe("0007_uid1_reporting_type");
+    expect(ledgerDocId("0007", "uid1", 2)).toBe("0007_g2_uid1");
+    expect(ledgerDocId("0007", "uid1", 2, "reporting_result")).toBe("0007_g2_uid1_reporting_result");
+  });
+
+  it("orders settlement ops before reporting ops and floors only penalties", () => {
+    const counted = new Map([
+      ["a", { playerUid: "a", typePick: "run" as const, bucketPick: "0", typeStake: 10, resultStake: 0 }],
+      ["b", { playerUid: "b", typePick: "pass" as const, bucketPick: "0", typeStake: 10, resultStake: 0 }],
+    ]);
+    const summary = computeSettlement(counted, { type: "run", bucket: "0" });
+    const plan = buildSettlementPlan("0001", 1, 5_000, summary, [
+      { uid: "b", delta: -3, reason: "reporting_penalty", pool: "type" },
+      { uid: "a", delta: 3, reason: "reporting_bonus", pool: "type" },
+    ]);
+    expect(plan.ops.map((op) => [op.docId, op.reason, op.floorAtZero ?? false])).toEqual([
+      ["0001_g1_a", "settlement", false],
+      ["0001_g1_b", "settlement", false],
+      ["0001_g1_b_reporting_type", "reporting_penalty", true],
+      ["0001_g1_a_reporting_type", "reporting_bonus", false],
+    ]);
+    expect(plan.ops[0].statsInc).toEqual({ typeBets: 1, typeCorrect: 1, typeWrong: 0, resultCorrect: 1 });
+    expect(plan.ops[1].statsInc).toEqual({ typeBets: 1, typeCorrect: 0, typeWrong: 1, resultCorrect: 0 });
+    expect(plan).toMatchObject({ gen: 1, cutoffAtMillis: 5_000, typePool: 20, typeWinners: 1 });
+  });
+
+  it("appliedDelta floors penalties at the balance and computes top-ups", () => {
+    expect(appliedDelta({ delta: -3, floorAtZero: true }, 10)).toBe(-3);
+    expect(appliedDelta({ delta: -3, floorAtZero: true }, 1)).toBe(-1);
+    expect(appliedDelta({ delta: -3, floorAtZero: true }, 0)).toBe(0);
+    expect(appliedDelta({ delta: -50 }, 0)).toBe(-50);
+    expect(appliedDelta({ delta: 0, topUpTo: 100 }, -3)).toBe(103);
+    expect(appliedDelta({ delta: 0, topUpTo: 100 }, 5)).toBe(0);
+    expect(topUpDelta(0, 100)).toBe(100);
+  });
+
+  it("breaks same-timestamp revision ties by revision ID, not input order", () => {
+    const base = { playerUid: "a", typeStake: 1, resultStake: 0, placedAtMillis: 1_000 };
+    const r1 = { ...base, typePick: "run" as const, bucketPick: "0", revisionId: "aaa" };
+    const r2 = { ...base, typePick: "pass" as const, bucketPick: "0", revisionId: "bbb" };
+    expect(selectCountedWagers([r1, r2], 2_000).get("a")?.typePick).toBe("pass");
+    expect(selectCountedWagers([r2, r1], 2_000).get("a")?.typePick).toBe("pass");
   });
 });

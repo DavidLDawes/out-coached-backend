@@ -4,12 +4,12 @@
 // claim and not a per-game Firestore list like operatorUids.
 //
 // Usage (against prod, needs GOOGLE_APPLICATION_CREDENTIALS or gcloud ADC):
-//   npx ts-node src/scripts/grantMonitor.ts <uid>            # grant
-//   npx ts-node src/scripts/grantMonitor.ts <uid> --revoke   # revoke
+//   FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/grantMonitor.ts <uid>            # grant
+//   FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/grantMonitor.ts <uid> --revoke   # revoke
 //
 // Against the Auth emulator, set FIREBASE_AUTH_EMULATOR_HOST first.
 
-import { initializeApp } from "firebase-admin/app";
+import { initAdminApp, runScript } from "./adminApp";
 import { getAuth } from "firebase-admin/auth";
 
 const uid = process.argv[2];
@@ -20,7 +20,7 @@ if (!uid) {
   process.exit(1);
 }
 
-initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID ?? "out-coached" });
+initAdminApp();
 
 async function main() {
   const auth = getAuth();
@@ -36,4 +36,4 @@ async function main() {
   console.log("The user must re-authenticate (or refresh their ID token) for it to take effect.");
 }
 
-main().then(() => process.exit(0));
+runScript(main);

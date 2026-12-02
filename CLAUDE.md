@@ -43,8 +43,10 @@ anywhere else in the project.
    `placedAt <= cutoffAt` — there is no countdown to enforce server-side.
 5. **Settlement is idempotent and strictly sequential.** One settlement
    invocation per play, keyed by `playId`; ledger doc IDs are
-   `{playId}_{uid}` so retries can't double-pay. `handlers.ts` refuses to
-   settle play *n* before play *n−1* has settled or been voided.
+   `{playId}_{uid}` (`{playId}_g{n}_{uid}` after the play's n-th UNDO, so a
+   re-settlement never collides with the reversed one) so retries can't
+   double-pay. `handlers.ts` refuses to settle play *n* before play *n−1*
+   has settled or been voided.
 6. **Stakes deduct at settlement, not at placement.** Balances only change
    via the ledger-writing functions here (settlement, refund/void, undo,
    top-up) — never anywhere else.
@@ -68,9 +70,10 @@ anywhere else in the project.
   action (settle, void, undo) should log outcome, not just failure.
 - Test both ways: `npx vitest run` for pure math (instant), `npm run
   test:emulator` for `handlers.ts` against a real Firestore emulator (needs
-  JDK 21+, separate from any other JDK on the machine). `npm run lint` too
-  (ESLint flat config, `eslint.config.mjs`). All three run in CI on every PR
-  and before every deploy (`.github/workflows/ci.yml` / `deploy.yml`).
+  JDK 21+, separate from any other JDK on the machine). `npm run lint` and
+  `npm run typecheck` too (ESLint flat config, `eslint.config.mjs`). All of
+  them run in CI on every PR and before every deploy
+  (`.github/workflows/ci.yml` / `deploy.yml`).
 - Deploys run on push to `main` via a dedicated least-privilege GCP service
   account (`github-deploy@out-coached.iam.gserviceaccount.com`, key in the
   `GCP_SA_KEY` repo secret) — don't broaden its roles without a reason.

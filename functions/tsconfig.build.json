@@ -1,0 +1,7 @@
+{
+  // Deployed build: tests, emulator helpers, and admin scripts are excluded so
+  // they aren't compiled into lib/ and uploaded with the functions. The base
+  // tsconfig.json still covers all of src for `npm run typecheck` and ESLint.
+  "extends": "./tsconfig.json",
+  "exclude": ["src/**/*.test.ts", "src/emulator-test-utils.ts", "src/scripts/**"]
+}

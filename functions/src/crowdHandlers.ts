@@ -7,24 +7,25 @@
 // transition is recorded to games/{gameId}/shadowDecisions instead of being
 // applied — that's PLAN.md CR-5's calibration data.
 
-import { FieldValue, Firestore, Timestamp } from "firebase-admin/firestore";
+import { DocumentReference, FieldValue, Firestore, Timestamp } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 import { logger } from "firebase-functions/v2";
 import { detectBurst, type SignalLike } from "./crowd/burst";
 import { evaluateVote, tallyVote, type ReportLike } from "./crowd/consensus";
 import { computeQuorum, evaluateAcceptance } from "./crowd/quorum";
-import { resolveCrowdConfig, validateGameConfig, CROWD_DEFAULTS, type CrowdConfig } from "./crowd/config";
+import {
+  resolveCrowdConfig,
+  validateGameConfig,
+  CROWD_DEFAULTS,
+  defaultGameConfig,
+  type CrowdConfig,
+} from "./crowd/config";
 import { selectCountedWagers, type CountedWager } from "./settlement";
-import type {
-  CrowdReport,
-  Game,
-  GameConfig,
-  MomentSignal,
-  MomentType,
-  Play,
-  PlayType,
-  WagerRevision,
-} from "./types";
+import { loadWagerRevisions } from "./handlers";
+import type { CrowdReport, Game, GameConfig, MomentSignal, MomentType, Play, PlayType, ReportPhase } from "./types";
+
+/** Firestore's gRPC ALREADY_EXISTS status code. */
+const ALREADY_EXISTS = 6;
 
 // ---------------------------------------------------------------------------
 // Shadow-mode recording
@@ -37,11 +38,18 @@ async function recordShadowDecision(
   decision: Record<string, unknown>,
 ): Promise<void> {
   // Deterministic doc IDs make repeated evaluation of the same would-be
-  // decision idempotent — later evaluations just overwrite the same record.
-  await firestore.doc(`games/${gameId}/shadowDecisions/${docId}`).set({
-    ...decision,
-    recordedAt: FieldValue.serverTimestamp(),
-  });
+  // decision idempotent. The first record wins: it's the moment the crowd
+  // would actually have acted, which is what CR-5 calibrates against, and
+  // later re-evaluations (every further report re-runs the handler) must
+  // not overwrite it.
+  try {
+    await firestore.doc(`games/${gameId}/shadowDecisions/${docId}`).create({
+      ...decision,
+      recordedAt: FieldValue.serverTimestamp(),
+    });
+  } catch (error) {
+    if ((error as { code?: number }).code !== ALREADY_EXISTS) throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +143,19 @@ async function applyMomentTransition(
   });
 }
 
+async function latestShadowBurst(firestore: Firestore, gameId: string, momentType: MomentType): Promise<number | null> {
+  const snap = await firestore
+    .collection(`games/${gameId}/shadowDecisions`)
+    .where("momentType", "==", momentType)
+    .get();
+  let latest: number | null = null;
+  for (const doc of snap.docs) {
+    const at = doc.get("burstAtMillis") as number | undefined;
+    if (typeof at === "number" && (latest === null || at > latest)) latest = at;
+  }
+  return latest;
+}
+
 export async function handleMomentSignal(
   firestore: Firestore,
   gameId: string,
@@ -163,15 +184,28 @@ export async function handleMomentSignal(
   // adMode flip count toward the next one. One-shot moments are covered by
   // the state gate instead.
   if (momentType === "commercial_enter" || momentType === "commercial_exit") {
-    const changedAt = (game as { adModeChangedAt?: Timestamp }).adModeChangedAt;
+    const changedAt = game.adModeChangedAt;
     if (changedAt) signals = signals.filter((s) => s.atMillis > changedAt.toMillis());
+    // Shadow mode never flips adMode, so drop signals already covered by a
+    // recorded burst — otherwise every later press re-detects the first one.
+    if (crowd.crowdMode === "shadow") {
+      const lastRecorded = await latestShadowBurst(firestore, gameId, momentType);
+      if (lastRecorded !== null) signals = signals.filter((s) => s.atMillis > lastRecorded);
+    }
   }
 
-  const burstAt = detectBurst(signals, crowd.snapBurstWindowSeconds * 1000, crowd.momentBurstMinReports);
+  const burstAt = detectBurst(signals, crowd.momentBurstWindowSeconds * 1000, crowd.momentBurstMinReports);
   if (burstAt === null) return;
 
   if (crowd.crowdMode === "shadow") {
-    await recordShadowDecision(firestore, gameId, `${momentType}_${game.status}_${game.period}`, {
+    // Commercial moments recur within a period (and in shadow mode adMode
+    // never flips, so the stale-signal filter never advances): key each
+    // burst by its own time so every one is kept.
+    const recurring = momentType === "commercial_enter" || momentType === "commercial_exit";
+    const docId = recurring
+      ? `${momentType}_${burstAt}`
+      : `${momentType}_${game.status}_${game.period}`;
+    await recordShadowDecision(firestore, gameId, docId, {
       kind: "moment",
       momentType,
       burstAtMillis: burstAt,
@@ -223,32 +257,32 @@ export async function operatorForceMomentHandler(
 // Per-play reports (§12.2 snap, §12.3 type/result votes)
 // ---------------------------------------------------------------------------
 
-interface EligibleWagers {
-  counted: Map<string, CountedWager>;
-  cutoffMillis: number;
-}
-
+/**
+ * The counted wagers for a locked play, cached in
+ * plays/{playId}/crowdCache/countedWagers on first use. Once a play is
+ * locked, no wager can be added (rules require state "open") and the cutoff
+ * is fixed, so the counted set never changes — every later vote evaluation
+ * reads one doc instead of re-scanning every wager revision.
+ */
 async function loadCountedWagers(
   firestore: Firestore,
   gameId: string,
   playId: string,
   snapAtMillis: number,
   config: GameConfig,
-): Promise<EligibleWagers> {
+): Promise<Map<string, CountedWager>> {
   const cutoffMillis = snapAtMillis - config.lockWindowSeconds * 1000;
-  const wagersSnap = await firestore.collection(`games/${gameId}/plays/${playId}/wagers`).get();
-  const revisions = wagersSnap.docs.map((doc) => {
-    const data = doc.data() as WagerRevision;
-    return {
-      playerUid: data.playerUid,
-      typePick: data.typePick,
-      bucketPick: data.bucketPick,
-      typeStake: data.typeStake,
-      resultStake: data.resultStake,
-      placedAtMillis: data.placedAt.toMillis(),
-    };
-  });
-  return { counted: selectCountedWagers(revisions, cutoffMillis), cutoffMillis };
+  const playRef = firestore.doc(`games/${gameId}/plays/${playId}`);
+  const cacheRef = playRef.collection("crowdCache").doc("countedWagers");
+  const cached = await cacheRef.get();
+  if (cached.exists && cached.get("cutoffMillis") === cutoffMillis) {
+    const wagers = cached.get("wagers") as CountedWager[];
+    return new Map(wagers.map((w) => [w.playerUid, w]));
+  }
+
+  const counted = selectCountedWagers(await loadWagerRevisions(playRef.collection("wagers")), cutoffMillis);
+  await cacheRef.set({ cutoffMillis, wagers: [...counted.values()] });
+  return counted;
 }
 
 function reportsFor(
@@ -348,6 +382,7 @@ export async function handleReport(
   gameId: string,
   playId: string,
   nowMillis: number = Date.now(),
+  triggerPhase?: ReportPhase,
 ): Promise<void> {
   const gameRef = firestore.doc(`games/${gameId}`);
   const [game, play] = await Promise.all([
@@ -361,6 +396,10 @@ export async function handleReport(
   if (!game || !play) return;
   const crowd = resolveCrowdConfig(game.config);
   if (crowd.crowdMode === "off") return;
+  // Only the current play can be acted on. A report on any other play (an
+  // old one, or the next play after an undo rewound currentPlayId) must not
+  // lock or resolve it out of sequence.
+  if (playId !== game.currentPlayId) return;
 
   // Every report write on this play — snap bursts especially — re-triggers
   // this whole function, and a full reports-subcollection scan is the
@@ -371,10 +410,18 @@ export async function handleReport(
   // plus a full subcollection scan.
   const votePending = play.state === "locked" && !play.result && !!play.snapAt && !play.settlement?.reversedBy;
   if (play.state !== "open" && !votePending) return;
+  // The report that triggered this call can only matter in its own phase:
+  // a snap press after the lock, or a vote while still open, changes nothing.
+  if (triggerPhase === "snap" && play.state !== "open") return;
+  if (triggerPhase !== undefined && triggerPhase !== "snap" && play.state === "open") return;
 
+  // Read only the phases that can matter right now.
   const playRef = gameRef.collection("plays").doc(playId);
-  const reportsSnap = await playRef.collection("reports").get();
-  const reports = reportsSnap.docs.map((d) => d.data() as CrowdReport);
+  const reportsQuery =
+    play.state === "open"
+      ? playRef.collection("reports").where("phase", "==", "snap")
+      : playRef.collection("reports").where("phase", "in", ["type", "result"]);
+  const reports = (await reportsQuery.get()).docs.map((d) => d.data() as CrowdReport);
 
   // --- Snap burst (§12.2) -------------------------------------------------
   if (play.state === "open") {
@@ -412,7 +459,7 @@ export async function handleReport(
   // votePending (checked above) already guarantees locked, no result yet,
   // snapAt present, and not undo-reversed.
   const snapAtMillis = play.snapAt!.toMillis();
-  const { counted } = await loadCountedWagers(firestore, gameId, playId, snapAtMillis, game.config);
+  const counted = await loadCountedWagers(firestore, gameId, playId, snapAtMillis, game.config);
 
   const flagReasons: string[] = [...(play.reportingFlag?.reasons ?? [])];
   const updates: Record<string, unknown> = {};
@@ -469,7 +516,7 @@ export async function handleReport(
         if (flagReasons.length > 0) {
           updates.reportingFlag = buildFlag(flagReasons, typeShare, undefined);
         }
-        await playRef.update(updates);
+        await commitVoteUpdates(firestore, playRef, updates);
       }
       return;
     }
@@ -503,8 +550,34 @@ export async function handleReport(
     updates.reportingFlag = buildFlag(flagReasons, typeShare, resultShare);
   }
   updates.result = { type: typeOfficial, bucket: resultOfficial };
-  await playRef.update(updates);
-  logger.info("handleReport: crowd result finalized", { gameId, playId, typeOfficial, resultOfficial });
+  const committed = await commitVoteUpdates(firestore, playRef, updates);
+  logger.info(committed ? "handleReport: crowd result finalized" : "handleReport: finalize lost a race, no-op", {
+    gameId,
+    playId,
+    typeOfficial,
+    resultOfficial,
+  });
+}
+
+/**
+ * Writes vote outcomes only if the play is still awaiting them: locked, no
+ * result yet, not undo-reversed, and with no different typeOfficial already
+ * recorded by a concurrent evaluation. Concurrent report triggers (and the
+ * sweep) evaluate from slightly different snapshots; without this check a
+ * later one could overwrite a result settlement has already claimed.
+ */
+async function commitVoteUpdates(
+  firestore: Firestore,
+  playRef: DocumentReference,
+  updates: Record<string, unknown>,
+): Promise<boolean> {
+  return await firestore.runTransaction(async (tx) => {
+    const current = (await tx.get(playRef)).data() as Play | undefined;
+    if (!current || current.state !== "locked" || current.result || current.settlement?.reversedBy) return false;
+    if (current.typeOfficial && updates.typeOfficial && current.typeOfficial !== updates.typeOfficial) return false;
+    tx.update(playRef, updates);
+    return true;
+  });
 }
 
 async function applyVoteVoid(
@@ -525,7 +598,11 @@ async function applyVoteVoid(
     if (!current || current.state !== "locked" || current.result) return;
     tx.update(playRef, {
       state: "voided",
-      reportingFlag: { reasons: [`voided_${reason}`] },
+      // Keep any flags already recorded (e.g. a thin type margin) for the audit trail.
+      reportingFlag: {
+        ...(current.reportingFlag ?? {}),
+        reasons: [...(current.reportingFlag?.reasons ?? []), `voided_${reason}`],
+      },
     });
   });
   logger.info("handleReport: play voided on quorum/margin shortfall", { gameId, playId, reason });
@@ -536,41 +613,48 @@ async function applyVoteVoid(
 // ---------------------------------------------------------------------------
 
 export async function sweepCrowdGames(firestore: Firestore, nowMillis: number = Date.now()): Promise<void> {
-  const gamesSnap = await firestore
-    .collection("games")
-    .where("config.crowdMode", "in", ["shadow", "live"])
-    .get();
+  // Only games in progress: holds and votes exist only while live/halftime.
+  // Filtering on status (a single-field index) keeps this from re-reading
+  // every crowd game ever created on every one-minute tick; crowdMode is
+  // filtered here in code to avoid needing a composite index.
+  const gamesSnap = await firestore.collection("games").where("status", "in", ["live", "halftime"]).get();
+  const crowdGames = gamesSnap.docs.filter((doc) => {
+    const mode = (doc.data() as Game).config?.crowdMode;
+    return mode === "shadow" || mode === "live";
+  });
 
-  for (const gameDoc of gamesSnap.docs) {
-    const game = gameDoc.data() as Game;
-    const gameId = gameDoc.id;
-    if (game.status === "final") continue;
+  const results = await Promise.allSettled(crowdGames.map((doc) => sweepOneGame(firestore, doc.id, doc.data() as Game, nowMillis)));
+  results.forEach((result, i) => {
+    if (result.status === "rejected") {
+      logger.error("sweepCrowdGames: game failed", { gameId: crowdGames[i].id, error: String(result.reason) });
+    }
+  });
+}
 
-    // §12.9 — expire grace-period holds into permanence (fail-safe: the
-    // crowd's call stands unless the monitor cancelled in time).
-    if (game.endGameHoldUntil && nowMillis >= game.endGameHoldUntil.toMillis()) {
-      const transition =
-        game.endGameHoldType === "start_ot"
-          ? { period: "OT" }
-          : { status: "final" as const };
-      await gameDoc.ref.update({
+async function sweepOneGame(firestore: Firestore, gameId: string, game: Game, nowMillis: number): Promise<void> {
+  // §12.9 — expire grace-period holds into permanence (fail-safe: the
+  // crowd's call stands unless the monitor cancelled in time). Re-checked in
+  // a transaction so a monitor's cancel that lands first wins.
+  if (game.endGameHoldUntil && nowMillis >= game.endGameHoldUntil.toMillis()) {
+    const gameRef = firestore.doc(`games/${gameId}`);
+    const holdType = await firestore.runTransaction(async (tx) => {
+      const current = (await tx.get(gameRef)).data() as Game | undefined;
+      if (!current?.endGameHoldUntil || nowMillis < current.endGameHoldUntil.toMillis()) return null;
+      const transition = current.endGameHoldType === "start_ot" ? { period: "OT" } : { status: "final" as const };
+      tx.update(gameRef, {
         ...transition,
         endGameHoldUntil: FieldValue.delete(),
         endGameHoldType: FieldValue.delete(),
       });
-      logger.info("sweepCrowdGames: hold expired, transition applied", {
-        gameId,
-        holdType: game.endGameHoldType,
-      });
-      continue;
-    }
-
-    // §12.3 — a stalled vote can't finalize itself from the per-write
-    // trigger alone; re-evaluate the current play with the clock moved on.
-    if (game.status === "live" || game.status === "halftime") {
-      await handleReport(firestore, gameId, game.currentPlayId, nowMillis);
-    }
+      return current.endGameHoldType ?? "end_game";
+    });
+    if (holdType) logger.info("sweepCrowdGames: hold expired, transition applied", { gameId, holdType });
+    return;
   }
+
+  // §12.3 — a stalled vote can't finalize itself from the per-write
+  // trigger alone; re-evaluate the current play with the clock moved on.
+  await handleReport(firestore, gameId, game.currentPlayId, nowMillis);
 }
 
 // ---------------------------------------------------------------------------
@@ -586,15 +670,21 @@ export async function cancelHoldHandler(
     throw new HttpsError("permission-denied", "Only monitors may cancel a hold.");
   }
   const gameRef = firestore.doc(`games/${gameId}`);
-  const game = (await gameRef.get()).data() as Game | undefined;
-  if (!game?.endGameHoldUntil) {
+  // Transactional so a cancel can't "succeed" after the sweep has already
+  // made the hold permanent.
+  const holdType = await firestore.runTransaction(async (tx) => {
+    const game = (await tx.get(gameRef)).data() as Game | undefined;
+    if (!game?.endGameHoldUntil) return null;
+    tx.update(gameRef, {
+      endGameHoldUntil: FieldValue.delete(),
+      endGameHoldType: FieldValue.delete(),
+    });
+    return game.endGameHoldType ?? "end_game";
+  });
+  if (!holdType) {
     throw new HttpsError("failed-precondition", "No pending hold on this game.");
   }
-  await gameRef.update({
-    endGameHoldUntil: FieldValue.delete(),
-    endGameHoldType: FieldValue.delete(),
-  });
-  logger.info("cancelHoldHandler: hold cancelled", { gameId, holdType: game.endGameHoldType });
+  logger.info("cancelHoldHandler: hold cancelled", { gameId, holdType });
 }
 
 export async function monitorVoidPlayHandler(
@@ -607,11 +697,17 @@ export async function monitorVoidPlayHandler(
     throw new HttpsError("permission-denied", "Only monitors may void a play.");
   }
   const playRef = firestore.doc(`games/${gameId}/plays/${playId}`);
-  const play = (await playRef.get()).data() as Play | undefined;
-  if (!play || (play.state !== "open" && play.state !== "locked")) {
+  // Transactional: settlement claims a play with the same kind of
+  // transaction, so a void and a settlement can't both win.
+  const voided = await firestore.runTransaction(async (tx) => {
+    const play = (await tx.get(playRef)).data() as Play | undefined;
+    if (!play || (play.state !== "open" && play.state !== "locked")) return false;
+    tx.update(playRef, { state: "voided" });
+    return true;
+  });
+  if (!voided) {
     throw new HttpsError("failed-precondition", "Only an open or locked play can be voided.");
   }
-  await playRef.update({ state: "voided" });
   logger.info("monitorVoidPlayHandler: voided", { gameId, playId });
 }
 
@@ -641,10 +737,24 @@ export async function scheduleGameHandler(
   if (!args.gameId || !/^[a-zA-Z0-9_-]{3,40}$/.test(args.gameId)) {
     throw new HttpsError("invalid-argument", "gameId must be 3-40 chars of [a-zA-Z0-9_-].");
   }
-  if (!Number.isFinite(args.scheduledStartAtMillis)) {
+  if (typeof args.scheduledStartAtMillis !== "number" || !Number.isFinite(args.scheduledStartAtMillis)) {
     throw new HttpsError("invalid-argument", "scheduledStartAtMillis is required.");
   }
-  if (args.config) {
+  const now = Date.now();
+  if (args.scheduledStartAtMillis < now - 60 * 60_000 || args.scheduledStartAtMillis > now + 400 * 24 * 3600_000) {
+    throw new HttpsError("invalid-argument", "scheduledStartAtMillis must be no more than an hour ago and within 400 days.");
+  }
+  if (args.operatorUids !== undefined) {
+    const uids = args.operatorUids;
+    if (
+      !Array.isArray(uids) ||
+      uids.length > 10 ||
+      !uids.every((u) => typeof u === "string" && u.length > 0 && u.length <= 128)
+    ) {
+      throw new HttpsError("invalid-argument", "operatorUids must be an array of up to 10 uid strings.");
+    }
+  }
+  if (args.config !== undefined) {
     const configError = validateGameConfig(args.config);
     if (configError) throw new HttpsError("invalid-argument", configError);
   }
@@ -655,25 +765,7 @@ export async function scheduleGameHandler(
     if (existing.exists) return false;
 
     const config: GameConfig = {
-      lockWindowSeconds: 10,
-      grubstake: 1000,
-      minStake: 1,
-      buckets: {
-        run: ["loss", "0", "1", "2", "3", "4", "5+"],
-        pass: [
-          "incomplete",
-          "intercepted",
-          "sack",
-          "scramble",
-          "<5",
-          "5-7",
-          "8-10",
-          "11-15",
-          "16-20",
-          "21+",
-        ],
-      },
-      bustedTopUp: true,
+      ...defaultGameConfig(),
       crowdMode: CROWD_DEFAULTS.crowdMode,
       ...args.config,
     };

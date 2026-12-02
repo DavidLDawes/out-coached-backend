@@ -4,9 +4,9 @@
 // operatorUids set from scheduleGameHandler at creation time).
 //
 // Usage (needs GOOGLE_APPLICATION_CREDENTIALS or gcloud ADC):
-//   npx ts-node src/scripts/addOperatorToGame.ts <gameId> <uid>
+//   FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/addOperatorToGame.ts <gameId> <uid>
 
-import { initializeApp } from "firebase-admin/app";
+import { initAdminApp, runScript } from "./adminApp";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 
 const [gameId, uid] = process.argv.slice(2);
@@ -16,13 +16,20 @@ if (!gameId || !uid) {
   process.exit(1);
 }
 
-initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID ?? "out-coached" });
+initAdminApp();
 
 async function main() {
   const ref = getFirestore().doc(`games/${gameId}`);
+  // CLAUDE.md rule #8: an operator can't be a player in the same game. The
+  // rules block an operator's wagers regardless, but flag it loudly.
+  if ((await ref.collection("players").doc(uid).get()).exists) {
+    console.warn(
+      `WARNING: ${uid} already has a players doc in ${gameId}. As an operator they can no longer wager in it.`,
+    );
+  }
   await ref.update({ operatorUids: FieldValue.arrayUnion(uid) });
   const snap = await ref.get();
   console.log(`operatorUids for ${gameId}:`, snap.data()?.operatorUids);
 }
 
-main().then(() => process.exit(0));
+runScript(main);

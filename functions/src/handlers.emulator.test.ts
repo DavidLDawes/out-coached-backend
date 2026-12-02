@@ -6,7 +6,14 @@
 
 import { Timestamp } from "firebase-admin/firestore";
 import { beforeEach, describe, expect, it } from "vitest";
-import { advanceAfterVoidHandler, settlePlayHandler, undoLastSettlementHandler } from "./handlers";
+import {
+  advanceAfterVoidHandler,
+  recomputeLeaderboard,
+  settlePlayHandler,
+  topUpBustedPlayersHandler,
+  undoLastSettlementHandler,
+} from "./handlers";
+import { buildSettlementPlan, clampStakeToBalance, computeSettlement, ledgerDocId } from "./settlement";
 import { clearFirestoreEmulator, getTestFirestore } from "./emulator-test-utils";
 import type { Game, LedgerEntry, Leaderboard, Play, Player } from "./types";
 
@@ -179,7 +186,11 @@ describe("settlePlayHandler", () => {
       result: { type: "run", bucket: "0" },
     });
 
-    await expect(settlePlayHandler(db, GAME_ID, "0002")).rejects.toThrow(/still open/);
+    // Logged and skipped rather than thrown: the trigger retries on throw,
+    // and nothing it could do on a retry would make this play settleable.
+    await settlePlayHandler(db, GAME_ID, "0002");
+    expect((await getPlay("0002")).state).toBe("locked");
+    expect(await getLedgerEntries("0002")).toHaveLength(0);
   });
 
   it("is idempotent — calling it twice on an already-settled play is a no-op", async () => {
@@ -367,5 +378,217 @@ describe("undoLastSettlementHandler", () => {
     expect(leaderboard?.topBalance.find((e) => e.uid === "A")?.balance).toBe(1000);
     expect(leaderboard?.topBalance.find((e) => e.uid === "B")?.balance).toBe(1000);
     expect(leaderboard?.accuracy.entries?.every((e) => e.wrong === 0)).toBe(true);
+  });
+});
+
+// Regression tests for REVIEW.md #1-#3 and #11: settlement generations, the
+// undo claim, stored settlement plans, and the reporting-penalty floor.
+describe("settlement generations and undo claims", () => {
+  async function seedSimplePlay(balanceA = 100) {
+    await seedGame({ currentPlayId: "0001", operatorUids: ["op-1"] });
+    await seedPlayer("A", balanceA);
+    await seedPlayer("B", 1000);
+    await seedPlay("0001", { state: "locked", snapAt: ts(100_000), result: { type: "run", bucket: "0" } });
+    await seedWager("0001", "A", "pass", "0", balanceA, 0, 80_000); // loses
+    await seedWager("0001", "B", "run", "0", 100, 0, 80_000); // wins
+  }
+
+  it("re-settles after undo with fresh ledger entries, and can be undone again (#1)", async () => {
+    await seedSimplePlay();
+    await settlePlayHandler(db, GAME_ID, "0001");
+    expect((await getPlayer("A")).balance).toBe(0);
+    expect((await getPlayer("B")).balance).toBe(1100);
+
+    await undoLastSettlementHandler(db, GAME_ID, "0001", "op-1");
+    expect((await getPlayer("A")).balance).toBe(100);
+    expect((await getPlayer("B")).balance).toBe(1000);
+    expect((await getPlay("0001")).settlementGen).toBe(1);
+
+    // Operator re-enters the (corrected) result.
+    await db.doc(`games/${GAME_ID}/plays/0001`).update({ result: { type: "pass", bucket: "0" } });
+    await settlePlayHandler(db, GAME_ID, "0001");
+    expect((await getPlay("0001")).state).toBe("settled");
+    expect((await getPlayer("A")).balance).toBe(200);
+    expect((await getPlayer("B")).balance).toBe(900);
+    const statsA = (await getPlayer("A")).stats;
+    expect(statsA.typeBets).toBe(1);
+    expect(statsA.typeCorrect).toBe(1);
+    expect(statsA.typeWrong).toBe(0);
+    expect((await db.doc(`games/${GAME_ID}/ledger/${ledgerDocId("0001", "A", 1)}`).get()).exists).toBe(true);
+
+    // A second undo reverses only generation 1.
+    await undoLastSettlementHandler(db, GAME_ID, "0001", "op-1");
+    expect((await getPlayer("A")).balance).toBe(100);
+    expect((await getPlayer("B")).balance).toBe(1000);
+    expect((await getPlayer("A")).stats.typeBets).toBe(0);
+    expect((await getPlay("0001")).settlementGen).toBe(2);
+  });
+
+  it("reverses a settlement once when two undos race (#2)", async () => {
+    await seedSimplePlay();
+    await settlePlayHandler(db, GAME_ID, "0001");
+
+    const results = await Promise.allSettled([
+      undoLastSettlementHandler(db, GAME_ID, "0001", "op-1"),
+      undoLastSettlementHandler(db, GAME_ID, "0001", "op-1"),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect((await getPlayer("A")).balance).toBe(100);
+    expect((await getPlayer("B")).balance).toBe(1000);
+  });
+
+  it("resumes an interrupted undo without reversing anything twice (#2)", async () => {
+    await seedSimplePlay();
+    await settlePlayHandler(db, GAME_ID, "0001");
+    // Simulate an undo that claimed the play and reversed only A before dying.
+    await db.doc(`games/${GAME_ID}/plays/0001`).update({ state: "undoing" });
+    await db.doc(`games/${GAME_ID}/players/A`).update({ balance: 100, "stats.typeBets": 0, "stats.typeWrong": 0 });
+    await db.doc(`games/${GAME_ID}/ledger/0001_A_undo`).set({
+      delta: 100,
+      balanceAfter: 100,
+      reason: "undo",
+      playerUid: "A",
+      playId: "0001",
+      createdAt: ts(1),
+      gen: 0,
+    });
+
+    await undoLastSettlementHandler(db, GAME_ID, "0001", "op-1");
+    expect((await getPlayer("A")).balance).toBe(100);
+    expect((await getPlayer("A")).stats.typeBets).toBe(0);
+    expect((await getPlayer("B")).balance).toBe(1000);
+    expect((await getPlay("0001")).state).toBe("locked");
+  });
+
+  it("recovery replays the stored plan instead of re-clamping post-payout balances (#3)", async () => {
+    await seedSimplePlay(1000); // A stakes all 1000 on the loser
+    // The dead attempt claimed the play, stored its plan from the
+    // pre-settlement balances, and paid A (to 0) before dying.
+    const counted = new Map([
+      ["A", clampStakeToBalance({ playerUid: "A", typePick: "pass", bucketPick: "0", typeStake: 1000, resultStake: 0 }, 1000)],
+      ["B", clampStakeToBalance({ playerUid: "B", typePick: "run", bucketPick: "0", typeStake: 100, resultStake: 0 }, 1000)],
+    ]);
+    const plan = buildSettlementPlan("0001", 0, 90_000, computeSettlement(counted, { type: "run", bucket: "0" }), []);
+    await db.doc(`games/${GAME_ID}/plays/0001`).update({ state: "settling", settlementGen: 0 });
+    await db.doc(`games/${GAME_ID}/plays/0001/settlementPlans/g0`).set(JSON.parse(JSON.stringify(plan)));
+    await db.doc(`games/${GAME_ID}/players/A`).update({ balance: 0, "stats.typeBets": 1, "stats.typeWrong": 1 });
+    await db.doc(`games/${GAME_ID}/ledger/0001_A`).set({
+      delta: -1000,
+      balanceAfter: 0,
+      reason: "settlement",
+      playerUid: "A",
+      playId: "0001",
+      createdAt: ts(1),
+    });
+
+    await settlePlayHandler(db, GAME_ID, "0001");
+    expect((await getPlayer("B")).balance).toBe(2000); // 1000 − 100 + the full 1100 pool
+    expect((await getPlayer("A")).balance).toBe(0);
+    expect((await getPlay("0001")).state).toBe("settled");
+    expect((await getGame()).currentPlayId).toBe("0002");
+  });
+
+  it("floors a reporting penalty at zero rather than taking a balance negative (#11)", async () => {
+    await seedGame({
+      currentPlayId: "0001",
+      config: {
+        lockWindowSeconds: 10,
+        grubstake: 1000,
+        minStake: 1,
+        buckets: { run: ["0", "1"], pass: ["0"] },
+        bustedTopUp: false,
+        crowdMode: "live",
+        reportingBonusCredits: 3,
+      },
+    });
+    await seedPlayer("A", 100);
+    await seedPlayer("B", 1000);
+    await seedPlay("0001", { state: "locked", snapAt: ts(100_000), result: { type: "run", bucket: "0" } });
+    await seedWager("0001", "A", "pass", "0", 100, 0, 80_000); // all-in on the loser
+    await seedWager("0001", "B", "run", "0", 100, 0, 80_000); // a winner, so A's stake is actually lost
+    // A's self-serving type report matches A's own losing wager → penalty.
+    await db.doc(`games/${GAME_ID}/plays/0001/reports/r1`).set({
+      playerUid: "A",
+      phase: "type",
+      value: "pass",
+      reportedAt: ts(101_000),
+    });
+
+    await settlePlayHandler(db, GAME_ID, "0001");
+    expect((await getPlayer("A")).balance).toBe(0);
+    const reasons = (await getLedgerEntries("0001")).map((e) => e.reason);
+    expect(reasons.filter((r) => r.startsWith("reporting"))).toEqual([]); // floored to zero: no entry
+  });
+});
+
+describe("topUpBustedPlayersHandler (DESIGN.md §4.3)", () => {
+  it("tops busted players back up once, and only when the game opts in", async () => {
+    await seedGame({ currentPlayId: "0007", config: { ...(await defaultConfig()), bustedTopUp: true } });
+    await seedPlayer("busted", 0);
+    await seedPlayer("negative", -3);
+    await seedPlayer("fine", 500);
+
+    expect((await topUpBustedPlayersHandler(db, GAME_ID)).toppedUp).toBe(2);
+    expect((await getPlayer("busted")).balance).toBe(100);
+    expect((await getPlayer("negative")).balance).toBe(100);
+    expect((await getPlayer("fine")).balance).toBe(500);
+    const entry = (await db.doc(`games/${GAME_ID}/ledger/topup_half2_negative`).get()).data() as LedgerEntry;
+    expect(entry).toMatchObject({ delta: 103, balanceAfter: 100, reason: "topup", playId: "0007" });
+
+    // Idempotent: a retry, even after the balance drops again, pays nothing more.
+    await db.doc(`games/${GAME_ID}/players/busted`).update({ balance: 0 });
+    expect((await topUpBustedPlayersHandler(db, GAME_ID)).toppedUp).toBe(0);
+    expect((await getPlayer("busted")).balance).toBe(0);
+  });
+
+  it("does nothing when bustedTopUp is off", async () => {
+    await seedGame(); // bustedTopUp: false
+    await seedPlayer("busted", 0);
+    expect((await topUpBustedPlayersHandler(db, GAME_ID)).toppedUp).toBe(0);
+    expect((await getPlayer("busted")).balance).toBe(0);
+  });
+
+  async function defaultConfig() {
+    return (await import("./crowd/config")).defaultGameConfig();
+  }
+});
+
+describe("recomputeLeaderboard (query-based)", () => {
+  async function seedWithWrong(uid: string, balance: number, typeWrong: number) {
+    await db.doc(`games/${GAME_ID}/players/${uid}`).set({
+      displayName: uid,
+      balance,
+      stats: { typeBets: typeWrong, typeCorrect: 0, typeWrong, resultCorrect: 0 },
+    });
+  }
+
+  it("shows a perfect-count banner while more than five players are perfect", async () => {
+    await seedGame();
+    for (let i = 0; i < 6; i++) await seedWithWrong(`p${i}`, 1000 + i, 0);
+    await recomputeLeaderboard(db, GAME_ID);
+    const board = await getLeaderboard();
+    expect(board?.accuracy).toEqual({ mode: "perfect-count", perfectCount: 6 });
+    expect(board?.topBalance[0]).toEqual({ uid: "p5", name: "p5", balance: 1005 });
+  });
+
+  it("shows the top five with a tie note at the boundary", async () => {
+    await seedGame();
+    const wrongs = [0, 1, 1, 2, 2, 2, 2];
+    for (const [i, w] of wrongs.entries()) await seedWithWrong(`p${i}`, 1000, w);
+    await recomputeLeaderboard(db, GAME_ID);
+    const accuracy = (await getLeaderboard())?.accuracy;
+    expect(accuracy?.mode).toBe("top5");
+    expect(accuracy?.entries?.map((e) => e.wrong)).toEqual([0, 1, 1, 2, 2]);
+    expect(accuracy?.tieNote).toBe("…and 4 tied at 2 wrong");
+  });
+
+  it("tolerates a player doc with no displayName", async () => {
+    await seedGame();
+    await db.doc(`games/${GAME_ID}/players/anon`).set({
+      balance: 5000,
+      stats: { typeBets: 0, typeCorrect: 0, typeWrong: 0, resultCorrect: 0 },
+    });
+    await recomputeLeaderboard(db, GAME_ID);
+    expect((await getLeaderboard())?.topBalance[0]).toEqual({ uid: "anon", name: "", balance: 5000 });
   });
 });

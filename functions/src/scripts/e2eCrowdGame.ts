@@ -18,6 +18,7 @@
 import { initializeApp } from "firebase-admin/app";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { sweepCrowdGames } from "../crowdHandlers";
+import { DEFAULT_BUCKETS } from "../crowd/config";
 import type { Game, LedgerEntry, Play } from "../types";
 
 const PROJECT_ID = process.env.GCLOUD_PROJECT ?? "demo-out-coached-e2e";
@@ -98,10 +99,7 @@ async function main() {
       lockWindowSeconds: 1,
       grubstake: 1000,
       minStake: 1,
-      buckets: {
-        run: ["loss", "0", "1", "2", "3", "4", "5+"],
-        pass: ["incomplete", "intercepted", "sack", "scramble", "<5", "5-7", "8-10", "11-15", "16-20", "21+"],
-      },
+      buckets: { run: [...DEFAULT_BUCKETS.run], pass: [...DEFAULT_BUCKETS.pass] },
       bustedTopUp: false,
       crowdMode: "live",
       snapBurstWindowSeconds: 2,

@@ -10,6 +10,8 @@
 import { initializeApp } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import type { Game, Play } from "../types";
+import { defaultGameConfig } from "../crowd/config";
+import { runScript } from "./adminApp";
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error(
@@ -28,25 +30,7 @@ async function main() {
   const game: Game = {
     status: "live",
     config: {
-      lockWindowSeconds: 10,
-      grubstake: 1000,
-      minStake: 1,
-      buckets: {
-        run: ["loss", "0", "1", "2", "3", "4", "5+"],
-        pass: [
-          "incomplete",
-          "intercepted",
-          "sack",
-          "scramble",
-          "<5",
-          "5-7",
-          "8-10",
-          "11-15",
-          "16-20",
-          "21+",
-        ],
-      },
-      bustedTopUp: true,
+      ...defaultGameConfig(),
       // DESIGN.md §12 — crowd-run rollout gate. "off" keeps the seeded dev
       // game operator-driven; flip to "shadow"/"live" to exercise the crowd
       // path locally. Tunables not set here resolve to CROWD_DEFAULTS.
@@ -69,4 +53,4 @@ async function main() {
   console.log(`Seeded games/${GAME_ID} with operator ${OPERATOR_UID}.`);
 }
 
-main().then(() => process.exit(0));
+runScript(main);
