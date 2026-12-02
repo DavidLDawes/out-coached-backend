@@ -31,6 +31,34 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function isPlayer(gameId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/games/$(gameId)/players/$(request.auth.uid));
+    }
+
+    function play(gameId, playId) {
+      return get(/databases/$(database)/documents/games/$(gameId)/plays/$(playId)).data;
+    }
+
+    // Every play action (SNAP, VOID, result entry, wagers, crowd reports) is
+    // pinned to the game's current play. Without this, after an UNDO rewinds
+    // currentPlayId to play n, the still-open play n+1 could be locked and
+    // resolved out of sequence, and its settlement would be refused forever.
+    function isCurrentPlay(gameId, playId) {
+      return playId == game(gameId).currentPlayId;
+    }
+
+    // Fields a client write may touch, compared with the stored document.
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function isStake(value, gameId) {
+      // 0 is a legal "pick without stake" (busted players stay on the
+      // accuracy board, DESIGN.md §4.3); anything else must meet minStake.
+      return value is int && (value == 0 || value >= game(gameId).config.minStake);
+    }
+
     // ---- Crowd-run games (DESIGN.md §12) -----------------------------
     function crowdEnabled(gameId) {
       return game(gameId).config.get('crowdMode', 'off') != 'off';
@@ -45,14 +73,18 @@ service cloud.firestore {
 
     // §12.2 state gates — a momentType only counts while the game is in the
     // specific preceding state that signal is valid for.
+    // Mirrors crowdHandlers.ts momentApplies — keep the two in step.
     function momentGateOpen(gameId, t) {
       return (t == 'kickoff' && game(gameId).status == 'scheduled')
         || (t == 'end_q1' && game(gameId).status == 'live' && game(gameId).period == 'Q1')
         || (t == 'half' && game(gameId).status == 'live' && game(gameId).period == 'Q2')
         || (t == 'end_q3' && game(gameId).status == 'live' && game(gameId).period == 'Q3')
         || (t in ['start_ot', 'end_game'] && game(gameId).status == 'live'
-              && game(gameId).period in ['Q4', 'OT'])
-        || (t in ['commercial_enter', 'commercial_exit'] && game(gameId).status == 'live');
+              && game(gameId).period in ['Q4', 'OT']
+              && !('endGameHoldUntil' in game(gameId)))
+        || (t == 'commercial_enter' && game(gameId).status == 'live'
+              && game(gameId).get('adMode', 'game') != 'commercial')
+        || (t == 'commercial_exit' && game(gameId).get('adMode', 'game') == 'commercial');
     }
 
     // ---- games/{gameId} ---------------------------------------------
@@ -69,11 +101,13 @@ service cloud.firestore {
       // as of phase 2 (settlePlay / advanceAfterVoid / undoLastSettlement
       // own it via the Admin SDK) — never client-writable, operator
       // included, same as `config` and `operatorUids`.
+      // Status and period are constrained to their real values, and a final
+      // game stays final (re-opening it would also re-fire the game-live push).
       allow update: if isOperator(gameId)
-        && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['period', 'status'])
-        && request.resource.data.config == resource.data.config
-        && request.resource.data.operatorUids == resource.data.operatorUids;
+        && changedOnly(['period', 'status'])
+        && request.resource.data.status in ['scheduled', 'live', 'halftime', 'final']
+        && request.resource.data.period in ['Q1', 'Q2', 'Q3', 'Q4', 'OT']
+        && (resource.data.status != 'final' || request.resource.data.status == 'final');
 
       // ---- games/{gameId}/plays/{playId} -----------------------------
       // Play creation is Admin-SDK-only as of phase 2 (the settlement/void
@@ -88,17 +122,22 @@ service cloud.firestore {
 
         // SNAP (open -> locked), VOID (open|locked -> voided), and
         // result entry (locked, result written once) are the only
-        // client-writable transitions. 'settling' and 'settled' are
-        // never accepted from a client.
-        allow update: if isOperator(gameId) && (
+        // client-writable transitions. 'settling', 'settled' and 'undoing'
+        // are never accepted from a client. Each branch also pins exactly
+        // which fields may change: otherwise a result entry could rewrite
+        // snapAt (and so the retroactive cutoff, CLAUDE.md rules #2/#4), or
+        // a SNAP could smuggle in an unvalidated result.
+        allow update: if isOperator(gameId) && isCurrentPlay(gameId, playId) && (
           // SNAP
           (resource.data.state == 'open'
             && request.resource.data.state == 'locked'
-            && request.resource.data.snapAt == request.time)
+            && request.resource.data.snapAt == request.time
+            && changedOnly(['state', 'snapAt']))
           ||
           // VOID
           (resource.data.state in ['open', 'locked']
-            && request.resource.data.state == 'voided')
+            && request.resource.data.state == 'voided'
+            && changedOnly(['state']))
           ||
           // Result entry: state unchanged, `result` goes from unset to a
           // config-valid value. A correction goes through UNDO (state
@@ -109,6 +148,8 @@ service cloud.firestore {
           (resource.data.state == 'locked'
             && request.resource.data.state == 'locked'
             && resource.data.get('result', null) == null
+            && changedOnly(['result'])
+            && request.resource.data.result.keys().hasOnly(['type', 'bucket'])
             && request.resource.data.result.type in ['run', 'pass']
             && request.resource.data.result.bucket in
                  game(gameId).config.buckets[request.resource.data.result.type])
@@ -121,14 +162,18 @@ service cloud.firestore {
           allow read: if isSignedIn();
 
           allow create: if isSelf(request.resource.data.playerUid)
+            && request.resource.data.keys().hasOnly(
+                 ['playerUid', 'typePick', 'bucketPick', 'typeStake', 'resultStake', 'placedAt'])
             && !(request.auth.uid in game(gameId).operatorUids)
-            && get(/databases/$(database)/documents/games/$(gameId)/plays/$(playId)).data.state == 'open'
+            && isCurrentPlay(gameId, playId)
+            && game(gameId).status != 'final'
+            && play(gameId, playId).state == 'open'
             && request.resource.data.placedAt == request.time
             && request.resource.data.typePick in ['run', 'pass']
             && request.resource.data.bucketPick in
                  game(gameId).config.buckets[request.resource.data.typePick]
-            && request.resource.data.typeStake is int && request.resource.data.typeStake >= 0
-            && request.resource.data.resultStake is int && request.resource.data.resultStake >= 0
+            && isStake(request.resource.data.typeStake, gameId)
+            && isStake(request.resource.data.resultStake, gameId)
             && (request.resource.data.typeStake + request.resource.data.resultStake) <=
                  get(/databases/$(database)/documents/games/$(gameId)/players/$(request.auth.uid)).data.balance;
 
@@ -139,21 +184,27 @@ service cloud.firestore {
         // ---- .../reports/{reportId} — APPEND-ONLY (§12.2/§12.3) -------
         // Snap presses while the play is OPEN; type/result votes once it's
         // LOCKED. Values are validated against the config buckets the same
-        // way wagers are. Google-linked identities only (§12.6).
+        // way wagers are. Google-linked identities only (§12.6), and only
+        // players who joined this game: snap bursts count distinct uids
+        // before any stake-based eligibility applies, so without the
+        // membership check anyone could lock a play early.
         match /reports/{reportId} {
           allow read: if isSignedIn();
 
           allow create: if isSelf(request.resource.data.playerUid)
+            && request.resource.data.keys().hasOnly(['playerUid', 'phase', 'value', 'reportedAt'])
             && crowdEnabled(gameId)
             && isGoogleLinked()
+            && isPlayer(gameId)
+            && isCurrentPlay(gameId, playId)
             && request.resource.data.reportedAt == request.time
+            && request.resource.data.value is string
+            && request.resource.data.value.size() <= 40
             && request.resource.data.phase in ['snap', 'type', 'result']
             && (
-              (request.resource.data.phase == 'snap'
-                && get(/databases/$(database)/documents/games/$(gameId)/plays/$(playId)).data.state == 'open')
+              (request.resource.data.phase == 'snap' && play(gameId, playId).state == 'open')
               ||
-              (request.resource.data.phase in ['type', 'result']
-                && get(/databases/$(database)/documents/games/$(gameId)/plays/$(playId)).data.state == 'locked')
+              (request.resource.data.phase in ['type', 'result'] && play(gameId, playId).state == 'locked')
             )
             && (request.resource.data.phase != 'type'
                 || request.resource.data.value in ['run', 'pass'])
@@ -170,8 +221,10 @@ service cloud.firestore {
         allow read: if isSignedIn();
 
         allow create: if isSelf(request.resource.data.playerUid)
+          && request.resource.data.keys().hasOnly(['playerUid', 'momentType', 'signaledAt'])
           && crowdEnabled(gameId)
           && isGoogleLinked()
+          && isPlayer(gameId)
           && request.resource.data.signaledAt == request.time
           && momentGateOpen(gameId, request.resource.data.momentType);
 
@@ -188,6 +241,10 @@ service cloud.firestore {
       match /players/{uid} {
         allow read: if isSignedIn();
 
+        function isDisplayName(name) {
+          return name is string && name.size() <= 100;
+        }
+
         // A player joins by creating their own doc, seeded at the
         // game's configured grubstake — never a client-chosen balance.
         // §12.10: scheduled games are joinable only once the join window
@@ -199,7 +256,11 @@ service cloud.firestore {
           // wagering; this closes the doc itself so the restriction holds
           // even if operatorUids is edited after the fact.
           && !(uid in game(gameId).operatorUids)
+          && game(gameId).status != 'final'
+          && request.resource.data.keys().hasOnly(['displayName', 'balance', 'stats'])
+          && isDisplayName(request.resource.data.displayName)
           && request.resource.data.balance == game(gameId).config.grubstake
+          && request.resource.data.stats.keys().hasOnly(['typeBets', 'typeCorrect', 'typeWrong', 'resultCorrect'])
           && request.resource.data.stats.typeBets == 0
           && request.resource.data.stats.typeCorrect == 0
           && request.resource.data.stats.typeWrong == 0
@@ -211,9 +272,10 @@ service cloud.firestore {
 
         // Display name is the only thing a player can change themselves;
         // balance and stats move only through ledger-writing functions.
+        // Names are bounded: they're copied into the shared leaderboard doc.
         allow update: if isSelf(uid)
-          && request.resource.data.balance == resource.data.balance
-          && request.resource.data.stats == resource.data.stats;
+          && changedOnly(['displayName'])
+          && isDisplayName(request.resource.data.displayName);
 
         allow delete: if false;
       }
