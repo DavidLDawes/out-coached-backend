@@ -28,6 +28,23 @@ Functions, and it should stay that way; see this repo's CLAUDE.md.
 Runtime: Node.js 22 (see `functions/.nvmrc` / `functions/package.json`
 `engines.node`).
 
+## Quick start
+
+```bash
+cd functions
+npm ci
+npm run lint && npm run build
+npx vitest run               # unit tests, no emulator needed
+npm install -g firebase-tools
+npm run test:emulator        # integration tests against a real Firestore emulator (JDK 21+)
+```
+
+**CI:** `ci.yml` runs lint, the TypeScript build, the unit tests and the Firestore-emulator
+integration tests on every pull request. `deploy.yml` runs the same checks on every push
+to `main`, and only if they all pass deploys the Firestore rules, indexes and Cloud
+Functions to the live project, signed in as a least-privilege GCP service account.
+Details under [CI/CD](#cicd) and [Testing](#testing) below.
+
 ## Layout
 
 ```
@@ -72,8 +89,8 @@ functions/                Cloud Functions (TypeScript)
 
 ## CI/CD
 
-`deploy.yml` runs on every push to `main`: builds, runs the vitest suite,
-then deploys Firestore rules/indexes/functions to the live `out-coached`
+`deploy.yml` runs on every push to `main`: lints, builds, runs the unit and
+Firestore-emulator tests, then deploys Firestore rules/indexes/functions to the live `out-coached`
 project — authenticated via a dedicated GCP service account
 (`github-deploy@out-coached.iam.gserviceaccount.com`) whose key is stored as
 the `GCP_SA_KEY` repo secret. That service account holds exactly the roles
