@@ -84,7 +84,7 @@ function displayNameOf(data: Partial<Player> | undefined): string {
  * aggregations instead of a full players-collection scan, so its cost no
  * longer grows with the number of players in the game.
  */
-async function recomputeLeaderboard(firestore: Firestore, gameId: string): Promise<void> {
+export async function recomputeLeaderboard(firestore: Firestore, gameId: string): Promise<void> {
   const gameRef = firestore.doc(`games/${gameId}`);
   const players = gameRef.collection("players");
 

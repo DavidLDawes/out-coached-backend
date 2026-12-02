@@ -313,7 +313,8 @@ export function buildSettlementPlan(
 export function appliedDelta(op: Pick<LedgerOp, "delta" | "floorAtZero" | "topUpTo">, balance: number): number {
   if (op.topUpTo !== undefined) return topUpDelta(balance, op.topUpTo);
   if (!op.floorAtZero) return op.delta;
-  return Math.max(op.delta, -Math.max(balance, 0));
+  const floored = Math.max(op.delta, -Math.max(balance, 0));
+  return floored === 0 ? 0 : floored; // never -0 (it would be stored as such)
 }
 
 /** DESIGN.md §4.3 busted-player top-up: back up to `amount`, never down. */

@@ -549,10 +549,13 @@ describe("monitor void (§12.9)", () => {
 });
 
 describe("scheduleGame (§12.10 / §11.7)", () => {
+  // scheduleGame bounds the start time to [now − 1h, now + 400d].
+  const SOON = Date.now() + 3_600_000;
+
   it("creates a scheduled game with defaults; kickoff opens it later", async () => {
     const result = await scheduleGameHandler(
       db,
-      { gameId: "sunday-broncos", scheduledStartAtMillis: 1_000_000, config: { crowdMode: "live" } },
+      { gameId: "sunday-broncos", scheduledStartAtMillis: SOON, config: { crowdMode: "live" } },
       "scheduler-1",
       true,
     );
@@ -560,7 +563,7 @@ describe("scheduleGame (§12.10 / §11.7)", () => {
 
     const game = (await db.doc("games/sunday-broncos").get()).data() as Game;
     expect(game.status).toBe("scheduled");
-    expect(game.scheduledStartAt?.toMillis()).toBe(1_000_000);
+    expect(game.scheduledStartAt?.toMillis()).toBe(SOON);
     expect(game.operatorUids).toEqual(["scheduler-1"]);
     expect(game.config.crowdMode).toBe("live");
     expect(game.config.buckets.pass).toContain("scramble");
@@ -571,20 +574,20 @@ describe("scheduleGame (§12.10 / §11.7)", () => {
 
   it("rejects a non-admin caller", async () => {
     await expect(
-      scheduleGameHandler(db, { gameId: "nope", scheduledStartAtMillis: 1 }, "someone", false),
+      scheduleGameHandler(db, { gameId: "nope", scheduledStartAtMillis: SOON }, "someone", false),
     ).rejects.toThrow(/scheduling admins/);
   });
 
   it("rejects a duplicate gameId", async () => {
-    await scheduleGameHandler(db, { gameId: "dupe", scheduledStartAtMillis: 1 }, "scheduler-1", true);
+    await scheduleGameHandler(db, { gameId: "dupe", scheduledStartAtMillis: SOON }, "scheduler-1", true);
     await expect(
-      scheduleGameHandler(db, { gameId: "dupe", scheduledStartAtMillis: 2 }, "scheduler-1", true),
+      scheduleGameHandler(db, { gameId: "dupe", scheduledStartAtMillis: SOON + 1 }, "scheduler-1", true),
     ).rejects.toThrow(/already exists/);
   });
 
   it("rejects a malformed gameId", async () => {
     await expect(
-      scheduleGameHandler(db, { gameId: "a b!", scheduledStartAtMillis: 1 }, "scheduler-1", true),
+      scheduleGameHandler(db, { gameId: "a b!", scheduledStartAtMillis: SOON }, "scheduler-1", true),
     ).rejects.toThrow(/gameId/);
   });
 
@@ -592,12 +595,132 @@ describe("scheduleGame (§12.10 / §11.7)", () => {
     await expect(
       scheduleGameHandler(
         db,
-        { gameId: "bad-config", scheduledStartAtMillis: 1, config: { grubstake: -5 } },
+        { gameId: "bad-config", scheduledStartAtMillis: SOON, config: { grubstake: -5 } },
         "scheduler-1",
         true,
       ),
     ).rejects.toThrow(/grubstake/);
 
     expect((await db.doc("games/bad-config").get()).exists).toBe(false);
+  });
+
+  it("rejects unknown config keys and out-of-range crowd tunables", async () => {
+    await expect(
+      scheduleGameHandler(
+        db,
+        { gameId: "junk-key", scheduledStartAtMillis: SOON, config: { surprise: 1 } as never },
+        "scheduler-1",
+        true,
+      ),
+    ).rejects.toThrow(/Unknown or unsupported config key: surprise/);
+    await expect(
+      scheduleGameHandler(
+        db,
+        { gameId: "bad-mode", scheduledStartAtMillis: SOON, config: { crowdMode: "banana" as never } },
+        "scheduler-1",
+        true,
+      ),
+    ).rejects.toThrow(/crowdMode/);
+    await expect(
+      scheduleGameHandler(
+        db,
+        { gameId: "bad-quorum", scheduledStartAtMillis: SOON, config: { reportQuorumShare: -1 } },
+        "scheduler-1",
+        true,
+      ),
+    ).rejects.toThrow(/reportQuorumShare/);
+  });
+
+  it("rejects a start time in the past or malformed operatorUids", async () => {
+    await expect(
+      scheduleGameHandler(db, { gameId: "past", scheduledStartAtMillis: 1 }, "scheduler-1", true),
+    ).rejects.toThrow(/scheduledStartAtMillis/);
+    await expect(
+      scheduleGameHandler(
+        db,
+        { gameId: "bad-ops", scheduledStartAtMillis: SOON, operatorUids: [42] as never },
+        "scheduler-1",
+        true,
+      ),
+    ).rejects.toThrow(/operatorUids/);
+  });
+});
+
+// Regression tests for REVIEW.md #6, #7, #9, #12 and the shadow/sweep cost items.
+describe("crowd sequencing, races, and sweep scope", () => {
+  const SNAP = 100_000;
+
+  it("ignores reports on a play that isn't currentPlayId (#9)", async () => {
+    await seedGame({ currentPlayId: "0001" });
+    await seedPlay("0001", { state: "locked", snapAt: ts(50_000) });
+    await seedPlay("0002"); // e.g. still open after an undo rewound currentPlayId
+    for (const uid of ["a", "b", "c"]) await seedSnapReport("0002", uid, SNAP);
+    await handleReport(db, GAME_ID, "0002", SNAP + 1_000);
+    expect((await getPlay("0002")).state).toBe("open");
+  });
+
+  it("a snap report on an already-locked play doesn't re-run the vote (#6)", async () => {
+    await seedGame();
+    for (const uid of ["A", "B", "C"]) await seedPlayer(uid);
+    await seedPlay("0001", { state: "locked", snapAt: ts(SNAP) });
+    for (const uid of ["A", "B", "C"]) {
+      await seedWager("0001", uid, "run", "3", 100, 100, SNAP - 20_000);
+      await seedVoteReport("0001", uid, "type", "run", SNAP + 1_000);
+    }
+    // Stable supermajority, but the triggering report is a late snap press.
+    await handleReport(db, GAME_ID, "0001", SNAP + 10_000, "snap");
+    expect((await getPlay("0001")).typeOfficial).toBeUndefined();
+    // The same evaluation triggered by a vote does finalize the type.
+    await handleReport(db, GAME_ID, "0001", SNAP + 10_000, "type");
+    expect((await getPlay("0001")).typeOfficial).toBe("run");
+  });
+
+  it("never overwrites a result once settlement has claimed the play (#7)", async () => {
+    await seedGame();
+    for (const uid of ["A", "B", "C"]) await seedPlayer(uid);
+    await seedPlay("0001", { state: "locked", snapAt: ts(SNAP) });
+    for (const uid of ["A", "B", "C"]) {
+      await seedWager("0001", uid, "run", "3", 100, 100, SNAP - 20_000);
+      await seedVoteReport("0001", uid, "type", "run", SNAP + 1_000);
+      await seedVoteReport("0001", uid, "result", "3", SNAP + 1_000);
+    }
+    // A concurrent evaluation already finalized and settlement claimed it.
+    await db.doc(`games/${GAME_ID}/plays/0001`).update({ state: "settling", result: { type: "run", bucket: "4" } });
+    await handleReport(db, GAME_ID, "0001", SNAP + 10_000);
+    expect((await getPlay("0001")).result).toEqual({ type: "run", bucket: "4" });
+  });
+
+  it("the sweep skips final games and expires holds transactionally (#12)", async () => {
+    await seedGame({ status: "final", currentPlayId: "0001" });
+    await seedPlay("0001", { state: "locked", snapAt: ts(SNAP) });
+    await sweepCrowdGames(db, SNAP + 600_000);
+    // No vote ran on the final game's play (it would otherwise void at timeout).
+    expect((await getPlay("0001")).state).toBe("locked");
+  });
+
+  it("shadow mode keeps every commercial burst instead of overwriting one record", async () => {
+    await seedGame({}, { crowdMode: "shadow" });
+    await seedMomentSignal("a", "commercial_enter", 50_000);
+    await seedMomentSignal("b", "commercial_enter", 50_500);
+    await handleMomentSignal(db, GAME_ID, "commercial_enter", 51_000);
+    await seedMomentSignal("a", "commercial_enter", 90_000);
+    await seedMomentSignal("b", "commercial_enter", 90_500);
+    await handleMomentSignal(db, GAME_ID, "commercial_enter", 91_000);
+
+    const decisions = await db.collection(`games/${GAME_ID}/shadowDecisions`).get();
+    expect(decisions.docs.map((d) => d.get("burstAtMillis")).sort()).toEqual([50_500, 90_500]);
+    expect((await getGame()).adMode).toBeUndefined();
+  });
+
+  it("caches counted wagers once the play is locked", async () => {
+    await seedGame();
+    await seedPlayer("A");
+    await seedPlay("0001", { state: "locked", snapAt: ts(SNAP) });
+    await seedWager("0001", "A", "run", "3", 100, 100, SNAP - 20_000);
+    await seedVoteReport("0001", "A", "type", "run", SNAP + 1_000);
+    await handleReport(db, GAME_ID, "0001", SNAP + 2_000, "type");
+    const cache = await db.doc(`games/${GAME_ID}/plays/0001/crowdCache/countedWagers`).get();
+    expect(cache.get("cutoffMillis")).toBe(SNAP - 10_000);
+    expect(cache.get("wagers")).toHaveLength(1);
   });
 });
