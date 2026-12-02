@@ -58,16 +58,19 @@ functions/                Cloud Functions (TypeScript)
                             type/result votes, holds, sweep, scheduleGame,
                             monitor actions (PLAN.md CR-2)
   src/crowdHandlers.emulator.test.ts  Full crowd-run plays against the emulator
+  src/firestore.rules.emulator.test.ts  Security-rules tests (@firebase/rules-unit-testing)
   src/index.ts             Thin trigger/callable wrappers around handlers + ping
+  src/scripts/adminApp.ts  Shared script setup — requires FIREBASE_PROJECT_ID
   src/scripts/seedGame.ts  Dev-only emulator seed script
   src/scripts/grantMonitor.ts  Grants/revokes the §12.9 monitor custom claim
   src/scripts/e2eCrowdGame.ts  Trigger-level e2e crowd game against the full
                             emulator — not run in CI (slow, full-stack); run
                             manually via `npm run e2e` after `firebase emulators:start`
   eslint.config.mjs        ESLint flat config — `npm run lint`
+  tsconfig.build.json      Deployed build (excludes tests and scripts)
 .github/workflows/
-  ci.yml                   Lint + build + test on every PR
-  deploy.yml               Lint + build + test + deploy on push to main
+  ci.yml                   Lint + typecheck + build + test on every PR
+  deploy.yml               Runs ci.yml, then deploys, on push to main
 ```
 
 ## CI/CD
@@ -98,14 +101,26 @@ cp ../.firebaserc.example ../.firebaserc   # then edit in your project id
 ## Testing
 
 ```
-npm run lint             # ESLint (flat config, non-type-checked TS rules)
-npx vitest run           # pure math (settlement.ts) — instant, no emulator needed
-npm run test:emulator    # handlers.ts against a real Firestore emulator
+npm run lint             # ESLint (flat config, incl. type-aware promise rules)
+npm run typecheck        # tsc over all of src, tests and scripts included
+npx vitest run           # pure math (settlement.ts, crowd/*) — instant, no emulator
+npm run test:emulator    # handlers, crowd handlers, and firestore.rules against
+                         # a real Firestore emulator
 ```
 
 `test:emulator` requires **JDK 21+** (the Firestore emulator jar itself
-needs it — separate from whatever JDK you use for other projects). All three
-run in CI on every PR and before every deploy.
+needs it — separate from whatever JDK you use for other projects). All of
+these run in CI on every PR and before every deploy.
+
+## Admin scripts
+
+Scripts under `functions/src/scripts/` that talk to a real project need the
+target named explicitly — there is no default, so a missing variable can't
+silently mean production:
+
+```
+FIREBASE_PROJECT_ID=out-coached npx ts-node src/scripts/checkGame.ts <gameId>
+```
 
 ## Local development (emulators)
 

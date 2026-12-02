@@ -27,6 +27,95 @@ to `e8cdc30`.
 | 15 | Medium | CI | `dependabot.yml` targets `gradle`, so it updates nothing in this repo |
 | 16+ | Low / nit | Various | See the sections below |
 
+## Resolution status (branch `fix/review-findings`)
+
+Every finding below is fixed on this branch except the ones in the
+"Deferred" table. Each fix to a numbered bug has a regression test: the
+three **[reproduced]** bugs are now emulator tests that pass.
+
+| # | Status | What changed |
+|---|--------|--------------|
+| 1 | Fixed | Each play has a `settlementGen`. Ledger IDs become `{playId}_g{n}_{uid}` after the n-th undo (generation 0 keeps the old shape, so existing data still lines up), and undo reverses only the current generation. |
+| 2 | Fixed | Undo first claims the play atomically (`settled` → `undoing`). A call that finds `undoing` resumes the undo, and each reversal is skipped if its `_undo` entry already exists. |
+| 3 | Fixed | The settlement plan is stored in `plays/{id}/settlementPlans/g{n}` before any money moves, and recovery replays it. Ledger writes are transactions that check whether each entry exists and use balance increments. `settlePlay` now has `retry: true`. |
+| 4 | Fixed | Each operator play transition pins which fields it may change (`affectedKeys().hasOnly`), and the result map's keys are pinned too. |
+| 5 | Fixed | Reports and moment signals require a `players` doc in the game, the current play, and only the expected keys. |
+| 6 | Partly | The trigger now ignores reports whose phase can't matter, queries reports by phase, and reads counted wagers from a per-play cache. Type and result votes still scan the vote reports on each trigger (see Deferred). |
+| 7 | Fixed | Vote outcomes are written in a transaction that re-checks `locked`, no result, not reversed, and no conflicting `typeOfficial`. |
+| 8 | Fixed | Marking the play settled, opening the next play, and advancing `currentPlayId` happen in one transaction. |
+| 9 | Fixed | The rules pin SNAP, VOID, result entry, wagers and reports to `currentPlayId`, and `handleReport` ignores non-current plays. An out-of-sequence settlement is logged rather than thrown, so the retrying trigger doesn't loop on it. |
+| 10 | Fixed | Player docs have a key whitelist and a string `displayName` of at most 100 characters, and players may change only the name. The leaderboard copes with a missing name. |
+| 11 | Fixed | Reporting penalties are floored at 0. The DESIGN.md §4.3 halftime top-up (`topUpBustedAtHalftime`) is implemented behind `bustedTopUp`. The rules enforce `minStake` per stake, and 0 stays allowed. |
+| 12 | Fixed | `monitorVoidPlay`, `cancelHold`, and the sweep's hold expiry are transactional. |
+| 13 | Fixed | Every config key is whitelisted and range-checked. `operatorUids` and the start time are validated. |
+| 14 | Fixed | `src/firestore.rules.emulator.test.ts` adds 24 rules tests, run by `npm run test:emulator`. |
+| 15 | Fixed | Dependabot now covers npm in `functions/` and GitHub Actions. |
+
+The lower-severity items are also fixed:
+
+- The leaderboard is built from queries and count aggregations instead of a
+  full scan.
+- The sweep queries only `live`/`halftime` games, and one game's failure no
+  longer stops the rest.
+- The redundant settlement reads are gone.
+- Shadow decisions keep the first record, and each commercial burst is kept
+  separately.
+- Tests and scripts are excluded from the deploy build. A `typecheck` step
+  now covers them in CI.
+- Ties break deterministically in `selectCountedWagers` and the leaderboard.
+- The commercial gate is aligned between the rules and the code.
+- `adModeChangedAt` is now in the `Game` type.
+- The operator can set status and period only to their real values, and a
+  final game stays final.
+- Joining or wagering after `final` is refused.
+- `applyVoteVoid` keeps earlier flags.
+- Undo `balanceAfter` now comes from the real balance.
+- There is an optional `momentBurstWindowSeconds`, which defaults to the
+  snap window.
+- Callable failures are logged consistently.
+- The admin scripts require an explicit `FIREBASE_PROJECT_ID` and exit
+  non-zero on failure.
+- Bucket defaults are shared, and there is a single wager-loading helper and
+  a `LedgerEntryWrite` type.
+- The type-aware `no-floating-promises` lint rule is on.
+- In CI, `firebase-tools` is pinned, deploys have a concurrency group,
+  tokens have read-only permissions, and `deploy.yml` reuses `ci.yml`.
+
+**New finding while fixing:** `passBucketAdjacency` is a list of lists,
+which Firestore can't store. It therefore always resolves to its default,
+and `scheduleGame` now rejects it explicitly.
+
+### Deferred
+
+| Item | Why it's not in this branch |
+|------|-----------------------------|
+| A running tally doc for votes (rest of #6) | A single tally doc updated by every report would hit Firestore's roughly 1 write/s per-document limit during a burst. It needs a sharded design. Phase gating and the wager cache already remove the snap-report scans and every per-report wager scan. |
+| Per-user report rate limiting (#5) | Needs a counter scheme or a client change. Membership plus key checks already stop outsiders. |
+| Merging `settlePlay` and `advanceAfterVoid`; removing `ping` | Either change deletes a deployed function, and `firebase deploy --non-interactive` aborts rather than delete one. Do it in a deploy with `--force`, or delete the functions by hand. |
+| App Check on callables | The Android app doesn't send App Check tokens yet. Enforcing it now would break every callable. |
+| Workload Identity Federation instead of `GCP_SA_KEY` | Needs a GCP-side identity pool and provider setup first. |
+| SHA-pinning third-party actions | Dependabot (github-actions) now keeps the tags current. SHA pinning is a separate policy choice. |
+| `isGoogleLinked` → `== 'google.com'` | Needs confirmation of which sign-in providers the app actually uses. |
+| Wager visibility before the cutoff | A product question: whether showing others' picks is intended. |
+| `tallyVote` tie-break | Harmless: a tie means share ≤ 0.5, which is always below the auto-trust margin. |
+
+### Rollout notes
+
+- **No index changes.** Every new query and aggregation uses Firestore's
+  automatic single-field indexes.
+- **Existing data keeps working.** Plays settled before this change are
+  generation 0, and their ledger entries carry no `gen` field, which is read
+  as 0. A play left in `settling` by the old code has no stored plan, so it
+  computes one, which matches the old behavior.
+- **New function:** `topUpBustedAtHalftime` is created on deploy. The
+  `settlePlay`, `advanceAfterVoid`, and `topUpBustedAtHalftime` triggers run
+  with `retry: true`.
+- **Android app:** the field lists it writes for players, wagers, reports,
+  signals, and play transitions all match the new rules. It doesn't cap
+  display-name length, so a name over 100 characters will now be refused at
+  join. Add a cap in the app. The copy of rule #5's ledger-ID wording in
+  out-coached's CLAUDE.md should also be updated to match this repo's.
+
 ---
 
 ## Critical
