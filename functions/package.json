@@ -18,7 +18,7 @@
     "test:emulator": "firebase emulators:exec --only firestore \"vitest run --config vitest.emulator.config.ts\""
   },
   "dependencies": {
-    "firebase-admin": "^13.10.0",
+    "firebase-admin": "^14.5.1",
     "firebase-functions": "^7.4.0"
   },
   "devDependencies": {
