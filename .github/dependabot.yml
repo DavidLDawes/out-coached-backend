@@ -12,6 +12,10 @@ updates:
     directory: "/functions"
     schedule:
       interval: "weekly"
+    ignore:
+      # Hold: typescript-7 (.github/dependency-holds.yml)
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
