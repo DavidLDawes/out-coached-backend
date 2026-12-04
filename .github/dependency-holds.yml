@@ -1,0 +1,23 @@
+# Why each Dependabot `ignore` in dependabot.yml exists and what clears it.
+# Checked daily by git-mgr (VirtualSoundPNW/git-mgr, README "Dependency holds").
+# Add/remove a hold here whenever an ignore is added/removed there.
+
+holds:
+  - id: typescript-7
+    ignores: typescript
+    update_type: semver-major
+    branches: auto
+    reason: >-
+      typescript-eslint (8.74.0, latest and canary) declares peer
+      typescript ">=4.8.4 <6.1.0", so npm ci fails with ERESOLVE on TS 7
+      and lint can't run.
+    refs: [33]
+    clear_when:
+      peer_supports: { package: typescript-eslint, peer: typescript }
+    prerequisites:
+      - { package: typescript-eslint, at_least: from_condition }
+    action: |
+      Bump typescript-eslint to the first release supporting TS 7, then
+      remove the ignore in dependabot.yml and this hold. Run npm run
+      typecheck, lint, build and both test suites, since TS 7 (the native
+      Go compiler) may also change tsc / ts-node behaviour.
