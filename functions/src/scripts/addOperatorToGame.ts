@@ -29,7 +29,7 @@ async function main() {
   }
   await ref.update({ operatorUids: FieldValue.arrayUnion(uid) });
   const snap = await ref.get();
-  console.log(`operatorUids for ${gameId}:`, snap.data()?.operatorUids);
+  console.log("operatorUids for %s:", gameId,snap.data()?.operatorUids);
 }
 
 runScript(main);

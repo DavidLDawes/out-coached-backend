@@ -18,13 +18,13 @@ async function main() {
   const playersSnap = await db.collection(`games/${gameId}/players`).get();
   console.log("=== PLAYERS ===");
   for (const doc of playersSnap.docs) {
-    console.log(doc.id, JSON.stringify(doc.data()));
+    console.log("%s", doc.id, JSON.stringify(doc.data()));
   }
 
   const playsSnap = await db.collection(`games/${gameId}/plays`).get();
   console.log("\n=== PLAYS ===");
   for (const playDoc of playsSnap.docs.sort((a, b) => a.id.localeCompare(b.id))) {
-    console.log(`--- play ${playDoc.id} ---`, JSON.stringify(playDoc.data()));
+    console.log("--- play %s ---", playDoc.id,JSON.stringify(playDoc.data()));
     const wagersSnap = await playDoc.ref.collection("wagers").get();
     console.log(`  wagers:`, wagersSnap.docs.map((d) => d.data()));
     const reportsSnap = await playDoc.ref.collection("reports").get();
@@ -34,7 +34,7 @@ async function main() {
   const ledgerSnap = await db.collection(`games/${gameId}/ledger`).get();
   console.log("\n=== LEDGER ===");
   for (const doc of ledgerSnap.docs) {
-    console.log(doc.id, JSON.stringify(doc.data()));
+    console.log("%s", doc.id, JSON.stringify(doc.data()));
   }
 }
 runScript(main);

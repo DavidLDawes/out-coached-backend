@@ -19,11 +19,11 @@ async function main() {
   const playId = playIdArg ?? game?.currentPlayId;
   if (playId) {
     const playSnap = await db.doc(`games/${gameId}/plays/${playId}`).get();
-    console.log(`PLAY ${playId}:`, JSON.stringify(playSnap.data(), null, 2));
+    console.log("PLAY %s:", playId,JSON.stringify(playSnap.data(), null, 2));
     const wagersSnap = await db.collection(`games/${gameId}/plays/${playId}/wagers`).get();
-    console.log(`WAGERS on ${playId}:`, wagersSnap.docs.map((d) => d.data()));
+    console.log("WAGERS on %s:", playId,wagersSnap.docs.map((d) => d.data()));
     const reportsSnap = await db.collection(`games/${gameId}/plays/${playId}/reports`).get();
-    console.log(`REPORTS on ${playId}:`, reportsSnap.docs.map((d) => d.data()));
+    console.log("REPORTS on %s:", playId,reportsSnap.docs.map((d) => d.data()));
   }
 }
 runScript(main);
