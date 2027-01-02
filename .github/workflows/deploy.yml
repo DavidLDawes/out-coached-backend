@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Deploy functions with --force first. Skips all confirmations, including DELETING live functions not in the code"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,5 +44,14 @@ jobs:
 
       # Pinned; keep in step with ci.yml.
       - run: npm install -g firebase-tools@15.37.0
+
+      # firebase refuses to turn on a function's `retry: true` for the first
+      # time without --force; once it's live, normal deploys pass again. Manual
+      # opt-in only, because --force skips every other confirmation too. Limited
+      # to functions so it can't delete Firestore indexes missing from
+      # firestore.indexes.json.
+      - name: Force-deploy functions
+        if: ${{ inputs.force }}
+        run: firebase deploy --only functions --project out-coached --non-interactive --force
 
       - run: firebase deploy --only firestore:rules,firestore:indexes,functions --project out-coached --non-interactive

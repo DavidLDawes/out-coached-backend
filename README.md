@@ -106,6 +106,14 @@ Cloud Scheduler job a scheduled function is backed by) — nothing broader.
 Rotate the key via `gcloud iam service-accounts keys create` + re-running
 `gh secret set GCP_SA_KEY` if it's ever suspected compromised.
 
+**If a deploy fails with "Pass the --force option to deploy functions with a
+failure policy"**, a function has `retry: true` for the first time. Check its
+handler is idempotent, then run the workflow once by hand with the force box
+ticked (or `gh workflow run deploy.yml --ref main -f force=true`). Later
+deploys pass without it. `--force` skips every other functions confirmation
+too, including the one before deleting live functions that are no longer in
+the code, so check for those first.
+
 ## Setup
 
 ```
